@@ -82,6 +82,69 @@ const MIN_KEYWORD_LEN: usize = 3;
 // Container directories that may appear as ancestors of a cleanup target, but are never selectable.
 const CONTAINER_NAMES: &[&str] = &[".config", ".cache", ".local", "share", "state"];
 
+fn pacman_bin() -> PathBuf {
+    std::env::var_os("MOTE_PACMAN_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/pacman"))
+}
+
+fn valid_package_name(package: &str) -> bool {
+    !package.trim().is_empty()
+        && package
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'+' | b'.'))
+}
+
+/// Derive keyword sources from `pacman -Ql` output: binary basenames under `/usr/bin/`
+/// and desktop IDs under `/usr/share/applications/`.
+pub fn identity_from_package_files(package: &str, listing: &str) -> PackageIdentity {
+    let mut binaries = BTreeSet::new();
+    let mut desktop_ids = BTreeSet::new();
+    for line in listing.lines() {
+        let Some((_owner, path)) = line.trim().split_once(' ') else {
+            continue;
+        };
+        let path = path.trim();
+        if let Some(name) = path.strip_prefix("/usr/bin/") {
+            if !name.is_empty() && !name.contains('/') {
+                binaries.insert(name.to_string());
+            }
+        } else if let Some(name) = path.strip_prefix("/usr/share/applications/") {
+            if name.ends_with(".desktop") && name.len() > ".desktop".len() {
+                desktop_ids.insert(name.replace('/', "-"));
+            }
+        }
+    }
+    PackageIdentity {
+        package: package.to_string(),
+        binaries: binaries.into_iter().collect(),
+        desktop_ids: desktop_ids.into_iter().collect(),
+    }
+}
+
+/// Query metadata for an installed package; falls back to the package name if pacman cannot answer.
+pub fn package_identity(package: &str) -> PackageIdentity {
+    let fallback = PackageIdentity {
+        package: package.to_string(),
+        ..Default::default()
+    };
+    if !valid_package_name(package) {
+        return fallback;
+    }
+    let output = Command::new(pacman_bin())
+        .args(["-Ql", package])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            let listing = String::from_utf8_lossy(&output.stdout);
+            identity_from_package_files(package, &listing)
+        }
+        _ => fallback,
+    }
+}
+
 fn normalize(name: &str) -> String {
     name.chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -232,21 +295,14 @@ pub fn scan_home(home: &Path, identity: &PackageIdentity) -> io::Result<Vec<Cand
 }
 
 pub fn scan_installed(package: &str) -> Result<Vec<Candidate>, String> {
-    if package.trim().is_empty()
-        || !package
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'+' | b'.'))
-    {
+    if !valid_package_name(package) {
         return Err("包名不合法".into());
     }
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .ok_or("HOME 未设置")?;
-    let identity = PackageIdentity {
-        package: package.to_string(),
-        ..Default::default()
-    };
+    let identity = package_identity(package);
     scan_home(&home, &identity).map_err(|e| format!("扫描失败：{e}"))
 }
 
@@ -364,6 +420,34 @@ mod tests {
         assert!(kws.contains(&"demo-app".into()));
         assert!(kws.contains(&"org.example.demoapp".into()));
         assert!(!kws.iter().any(|k| k == "config" || k == "cache"));
+    }
+
+    #[test]
+    fn parses_pacman_file_listing_for_binaries_and_desktop_ids() {
+        let listing = "demo-app-git /usr/bin/\n\
+demo-app-git /usr/bin/demo-app\n\
+demo-app-git /usr/bin/demo-helper\n\
+demo-app-git /usr/share/applications/org.example.DemoApp.desktop\n\
+demo-app-git /usr/share/applications/sub/demo.desktop\n\
+demo-app-git /usr/share/doc/demo-app/README\n\
+demo-app-git /etc/demo-app.conf\n";
+        let id = identity_from_package_files("demo-app-git", listing);
+        assert_eq!(id.binaries, vec!["demo-app", "demo-helper"]);
+        assert_eq!(
+            id.desktop_ids,
+            vec!["org.example.DemoApp.desktop", "sub-demo.desktop"]
+        );
+        let kws = keywords(&id);
+        for expected in [
+            "demo-app-git",
+            "demo-app",
+            "demo-helper",
+            "org.example.demoapp",
+            "sub-demo",
+        ] {
+            assert!(kws.contains(&expected.into()), "missing keyword {expected}");
+        }
+        assert!(!kws.iter().any(|k| k.contains("readme") || k.contains("etc")));
     }
 
     #[test]

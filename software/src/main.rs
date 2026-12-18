@@ -78,19 +78,17 @@ enum JobResult {
     },
 }
 
-fn scan_leftovers(packages: &[String]) -> Result<Vec<leftover::Candidate>, String> {
+fn scan_leftovers(
+    identities: &[leftover::PackageIdentity],
+) -> Result<Vec<leftover::Candidate>, String> {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| "HOME 未设置".to_string())?;
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for package in packages {
-        let identity = leftover::PackageIdentity {
-            package: package.clone(),
-            ..Default::default()
-        };
-        for candidate in leftover::scan_home(&home, &identity)
+    for identity in identities {
+        for candidate in leftover::scan_home(&home, identity)
             .map_err(|e| format!("扫描残留失败：{e}"))?
         {
             if seen.insert(candidate.path.clone()) {
@@ -324,7 +322,13 @@ impl Software {
         }
     }
 
-    fn perform(&mut self, app: &CatalogApp, install: bool, ui: &mut Ui<'_>) {
+    fn perform(
+        &mut self,
+        app: &CatalogApp,
+        install: bool,
+        remove_orphans: bool,
+        ui: &mut Ui<'_>,
+    ) {
         if self.busy.is_some() || app.pending {
             return;
         }
@@ -339,7 +343,19 @@ impl Software {
                 for p in &app.packages {
                     set.remove(p);
                 }
-                self.message = format!("预览：已模拟卸载 {}", app.name);
+                if remove_orphans
+                    && let Route::Detail(state) = &self.route
+                    && let Some(Ok(plan)) = &state.plan
+                {
+                    for orphan in &plan.orphans {
+                        set.remove(&orphan.name);
+                    }
+                }
+                self.message = format!(
+                    "预览：已模拟卸载 {}{}",
+                    app.name,
+                    if remove_orphans { "（含孤儿依赖）" } else { "" }
+                );
             }
             self.installed = Some(set);
             self.tone = Tone::Success;
@@ -350,6 +366,9 @@ impl Software {
         } else {
             vec!["-R".into(), "--noconfirm".into()]
         };
+        if !install && remove_orphans {
+            args.push("--recursive".into());
+        }
         if install {
             match self.catalog.plan(&app.id) {
                 Ok(specs) => args.extend(specs),
@@ -371,6 +390,14 @@ impl Software {
         self.rx = Some(rx);
         let wake = ui.waker();
         thread::spawn(move || {
+            let identities = if install {
+                Vec::new()
+            } else {
+                packages
+                    .iter()
+                    .map(|pkg| leftover::package_identity(pkg))
+                    .collect::<Vec<_>>()
+            };
             let result = run_pacman(&args);
             let installed = installed_packages();
             let (ok, message) = match result {
@@ -379,7 +406,7 @@ impl Software {
                 Err(err) => (false, err),
             };
             let cleanup = if !install && ok {
-                Some(scan_leftovers(&packages))
+                Some(scan_leftovers(&identities))
             } else {
                 None
             };
@@ -469,6 +496,7 @@ impl Software {
         };
         state.plan = Some(Ok(TransactionPreview {
             packages,
+            orphans: Vec::new(),
             total_download_size,
         }));
     }
@@ -524,12 +552,12 @@ impl Software {
         let message = self.message.clone();
         let tone = self.tone;
         let preview = self.preview;
-        let (app, action) = match &mut self.route {
+        let (app, action, remove_orphans) = match &mut self.route {
             Route::Detail(state) => {
                 let done = state.app.packages.iter().all(|p| installed.contains(p));
                 let partial = !done && state.app.packages.iter().any(|p| installed.contains(p));
                 let action = detail::view(ui, state, done, partial, busy, preview, &message, tone);
-                (state.app.clone(), action)
+                (state.app.clone(), action, state.remove_orphans)
             }
             Route::Catalog => return,
         };
@@ -539,8 +567,8 @@ impl Software {
                 self.rx = None;
                 self.message.clear();
             }
-            Some(DetailAction::Install) => self.perform(&app, true, ui),
-            Some(DetailAction::Remove) => self.perform(&app, false, ui),
+            Some(DetailAction::Install) => self.perform(&app, true, false, ui),
+            Some(DetailAction::Remove) => self.perform(&app, false, remove_orphans, ui),
             Some(DetailAction::TrashLeftovers) => {
                 let paths = match &self.route {
                     Route::Detail(state) => state

@@ -84,9 +84,22 @@ fn preview_json(preview: &TransactionPreview) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
+    let orphans = preview
+        .orphans
+        .iter()
+        .map(|pkg| {
+            format!(
+                "{{\"name\":{},\"version\":{}}}",
+                json_escape(&pkg.name),
+                json_escape(&pkg.version)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
-        "{{\"packages\":[{}],\"total_download_size\":{},\"total_download_human\":{}}}",
+        "{{\"packages\":[{}],\"orphans\":[{}],\"total_download_size\":{},\"total_download_human\":{}}}",
         packages,
+        orphans,
         preview.total_download_size,
         json_escape(&format_size(preview.total_download_size))
     )

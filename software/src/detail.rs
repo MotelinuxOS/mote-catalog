@@ -26,6 +26,7 @@ pub struct DetailState {
     pub plan: Option<Result<TransactionPreview, String>>,
     pub confirm: Option<DetailAction>,
     pub leftover: Option<CleanupState>,
+    pub remove_orphans: bool,
 }
 
 impl DetailState {
@@ -43,6 +44,7 @@ impl DetailState {
             plan: None,
             confirm: None,
             leftover: None,
+            remove_orphans: false,
         }
     }
 }
@@ -140,7 +142,7 @@ fn metadata_card(ui: &mut Ui<'_>, state: &DetailState) {
     });
 }
 
-fn plan_card(ui: &mut Ui<'_>, state: &DetailState, installed: bool) {
+fn plan_card(ui: &mut Ui<'_>, state: &mut DetailState, installed: bool) {
     if state.app.pending {
         return;
     }
@@ -190,6 +192,28 @@ fn plan_card(ui: &mut Ui<'_>, state: &DetailState, installed: bool) {
                     ui.text(format!("… 另有 {} 个", preview.packages.len() - 5))
                         .muted()
                         .text_sm();
+                }
+                if installed && !preview.orphans.is_empty() {
+                    ui.text(format!(
+                        "可一并清理的孤儿依赖：{} 个（未被其他包需要且非显式安装）",
+                        preview.orphans.len()
+                    ))
+                    .muted()
+                    .text_sm();
+                    for pkg in preview.orphans.iter().take(5) {
+                        ui.text(format!("孤儿 {} {}", pkg.name, pkg.version))
+                            .muted()
+                            .text_sm();
+                    }
+                    if preview.orphans.len() > 5 {
+                        ui.text(format!("… 另有 {} 个孤儿", preview.orphans.len() - 5))
+                            .muted()
+                            .text_sm();
+                    }
+                    ui.checkbox(
+                        &mut state.remove_orphans,
+                        format!("同时移除 {} 个孤儿依赖", preview.orphans.len()),
+                    );
                 }
             }
         }
@@ -343,7 +367,7 @@ pub fn view(
                         {
                             state.confirm = None;
                         }
-                        ui.text("确认后通过 polkit 授权调用原生 pacman 卸载。")
+                        ui.text("确认后通过 polkit 授权调用原生 pacman 卸载；勾选孤儿依赖时使用递归移除。")
                             .muted()
                             .text_sm();
                     } else {
@@ -357,7 +381,7 @@ pub fn view(
                         {
                             state.confirm = Some(DetailAction::Remove);
                         }
-                        ui.text("先查看上方移除计划，确认后才会执行。")
+                        ui.text("先查看上方移除计划与可清理的孤儿依赖，确认后才会执行。")
                             .muted()
                             .text_sm();
                     }

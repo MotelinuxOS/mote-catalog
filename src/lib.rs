@@ -147,6 +147,7 @@ pub struct PreviewPackage {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransactionPreview {
     pub packages: Vec<PreviewPackage>,
+    pub orphans: Vec<PreviewPackage>,
     pub total_download_size: u64,
 }
 
@@ -282,6 +283,7 @@ pub fn parse_install_print(text: &str) -> Result<TransactionPreview, String> {
     let total_download_size = packages.iter().filter_map(|p| p.download_size).sum::<u64>();
     Ok(TransactionPreview {
         packages,
+        orphans: Vec::new(),
         total_download_size,
     })
 }
@@ -302,8 +304,28 @@ pub fn parse_remove_print(text: &str) -> Result<TransactionPreview, String> {
     }
     Ok(TransactionPreview {
         packages,
+        orphans: Vec::new(),
         total_download_size: 0,
     })
+}
+
+pub fn classify_remove_preview(
+    preview: TransactionPreview,
+    requested: &[String],
+) -> TransactionPreview {
+    let targets: HashSet<&str> = requested
+        .iter()
+        .map(|spec| spec.rsplit('/').next().unwrap_or(spec))
+        .collect();
+    let mut out = TransactionPreview::default();
+    for pkg in preview.packages {
+        if targets.contains(pkg.name.as_str()) {
+            out.packages.push(pkg);
+        } else {
+            out.orphans.push(pkg);
+        }
+    }
+    out
 }
 
 fn pacman_bin() -> std::path::PathBuf {
@@ -357,13 +379,15 @@ pub fn preview_remove(packages: &[String]) -> Result<TransactionPreview, String>
     }
     let mut args = vec![
         "-R".to_string(),
+        "--recursive".to_string(),
         "--print".to_string(),
         "--noconfirm".to_string(),
         "--print-format".to_string(),
         "%n\t%v".to_string(),
     ];
     args.extend(packages.iter().cloned());
-    parse_remove_print(&run_readonly_pacman(&args)?)
+    let all = parse_remove_print(&run_readonly_pacman(&args)?)?;
+    Ok(classify_remove_preview(all, packages))
 }
 
 #[cfg(test)]
@@ -459,8 +483,17 @@ Installed Size  : 60.00 MiB\n";
         let remove = parse_remove_print("foot\t1.28.0-2\n").unwrap();
         assert_eq!(remove.packages[0].name, "foot");
         assert_eq!(remove.packages[0].version, "1.28.0-2");
+        assert!(remove.orphans.is_empty());
         assert_eq!(remove.total_download_size, 0);
         assert!(parse_remove_print("foot").is_err());
+        let classified = classify_remove_preview(
+            parse_remove_print("foot\t1.28.0-2\nfcft\t3.3.0-1\nfontconfig\t2.16.0-1\n").unwrap(),
+            &["extra/foot".to_string()],
+        );
+        assert_eq!(classified.packages.len(), 1);
+        assert_eq!(classified.packages[0].name, "foot");
+        assert_eq!(classified.orphans.len(), 2);
+        assert_eq!(classified.orphans[0].name, "fcft");
         assert_eq!(format_size(0), "0 B");
         assert_eq!(format_size(1024), "1.00 KiB");
         assert_eq!(format_size(1024 * 1024), "1.00 MiB");
