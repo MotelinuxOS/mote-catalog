@@ -1,6 +1,22 @@
+use crate::leftover;
 use crate::tag;
 use cpui::{Bitmap, IconName as Icon, Key, Tone, Ui};
 use mote_catalog::{App as CatalogApp, PackageInfo, TransactionPreview, format_size};
+
+pub struct CleanupState {
+    pub candidates: Vec<leftover::Candidate>,
+    pub selected: Vec<bool>,
+}
+
+impl CleanupState {
+    pub fn new(candidates: Vec<leftover::Candidate>) -> Self {
+        let selected = vec![false; candidates.len()];
+        Self {
+            candidates,
+            selected,
+        }
+    }
+}
 
 pub struct DetailState {
     pub app: CatalogApp,
@@ -9,6 +25,7 @@ pub struct DetailState {
     pub info: Option<Result<Vec<PackageInfo>, String>>,
     pub plan: Option<Result<TransactionPreview, String>>,
     pub confirm: Option<DetailAction>,
+    pub leftover: Option<CleanupState>,
 }
 
 impl DetailState {
@@ -25,6 +42,7 @@ impl DetailState {
             info: None,
             plan: None,
             confirm: None,
+            leftover: None,
         }
     }
 }
@@ -34,6 +52,8 @@ pub enum DetailAction {
     Back,
     Install,
     Remove,
+    TrashLeftovers,
+    DismissLeftovers,
 }
 
 fn preview_image(name: &str) -> Option<Bitmap> {
@@ -386,6 +406,64 @@ pub fn view(
                 }
             });
         });
+
+        if let Some(cleanup) = &mut state.leftover {
+            ui.card().w_fill().p(14).gap(8).children(|ui| {
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text("清理卸载残留").font_medium();
+                    ui.spacer();
+                    tag(ui, "仅扫描家目录 · 仅移入回收站", false);
+                });
+                if cleanup.candidates.is_empty() {
+                    ui.text("未发现明显的用户目录残留。").muted().text_sm();
+                    if ui
+                        .button("关闭")
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .aria_label("关闭残留清理")
+                        .clicked()
+                    {
+                        action = Some(DetailAction::DismissLeftovers);
+                    }
+                } else {
+                    for i in 0..cleanup.candidates.len() {
+                        let candidate = &cleanup.candidates[i];
+                        let label = format!(
+                            "{}  {}  —  {}",
+                            candidate.confidence.as_str(),
+                            candidate.path.display(),
+                            candidate.reason
+                        );
+                        ui.checkbox(&mut cleanup.selected[i], label).disabled(busy);
+                    }
+                    let selected = cleanup.selected.iter().filter(|on| **on).count();
+                    if ui
+                        .button(format!("移入回收站（{selected}）"))
+                        .primary()
+                        .small()
+                        .disabled(busy || selected == 0)
+                        .aria_label(format!("移入回收站 {selected} 项"))
+                        .clicked()
+                    {
+                        action = Some(DetailAction::TrashLeftovers);
+                    }
+                    if ui
+                        .button("跳过")
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .aria_label("跳过残留清理")
+                        .clicked()
+                    {
+                        action = Some(DetailAction::DismissLeftovers);
+                    }
+                    ui.text("默认不选中任何项；执行前会再次校验路径，受保护目录、符号链接和家目录外路径一律拒绝，不做永久删除。")
+                        .muted()
+                        .text_sm();
+                }
+            });
+        }
     });
     if let Some(index) = request_preview {
         state.preview = index;

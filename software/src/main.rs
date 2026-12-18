@@ -4,13 +4,14 @@ use mote_catalog::{
     preview_install, preview_remove,
 };
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 mod detail;
 mod leftover;
-use detail::{DetailAction, DetailState};
+use detail::{CleanupState, DetailAction, DetailState};
 
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 640;
@@ -69,7 +70,36 @@ enum JobResult {
         ok: bool,
         message: String,
         installed: Result<BTreeSet<String>, String>,
+        cleanup: Option<Result<Vec<leftover::Candidate>, String>>,
     },
+    Cleaned {
+        id: String,
+        result: Result<Vec<PathBuf>, String>,
+    },
+}
+
+fn scan_leftovers(packages: &[String]) -> Result<Vec<leftover::Candidate>, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME 未设置".to_string())?;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for package in packages {
+        let identity = leftover::PackageIdentity {
+            package: package.clone(),
+            ..Default::default()
+        };
+        for candidate in leftover::scan_home(&home, &identity)
+            .map_err(|e| format!("扫描残留失败：{e}"))?
+        {
+            if seen.insert(candidate.path.clone()) {
+                out.push(candidate);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
 }
 
 fn installed_packages() -> Result<BTreeSet<String>, String> {
@@ -238,6 +268,7 @@ impl Software {
                 ok,
                 message,
                 installed,
+                cleanup,
             })) => {
                 self.rx = None;
                 if self.busy.as_deref() == Some(id.as_str()) {
@@ -248,7 +279,40 @@ impl Software {
                 }
                 self.message = message;
                 self.tone = if ok { Tone::Success } else { Tone::Danger };
+                if let Some(cleanup) = cleanup
+                    && let Route::Detail(state) = &mut self.route
+                    && state.app.id == id
+                {
+                    match cleanup {
+                        Ok(candidates) => {
+                            state.leftover = Some(CleanupState::new(candidates));
+                        }
+                        Err(err) => {
+                            self.message = err;
+                            self.tone = Tone::Danger;
+                        }
+                    }
+                }
                 let _ = (name, install);
+            }
+            Some(Ok(JobResult::Cleaned { id, result })) => {
+                self.rx = None;
+                self.busy = None;
+                match result {
+                    Ok(moved) => {
+                        if let Route::Detail(state) = &mut self.route
+                            && state.app.id == id
+                        {
+                            state.leftover = None;
+                        }
+                        self.message = format!("已将 {} 项残留移入回收站", moved.len());
+                        self.tone = Tone::Success;
+                    }
+                    Err(err) => {
+                        self.message = err;
+                        self.tone = Tone::Danger;
+                    }
+                }
             }
             Some(Err(())) => {
                 self.rx = None;
@@ -300,6 +364,7 @@ impl Software {
         }
         let id = app.id.clone();
         let name = app.name.clone();
+        let packages = app.packages.clone();
         self.busy = Some(name.clone());
         self.message.clear();
         let (tx, rx) = mpsc::channel();
@@ -313,6 +378,11 @@ impl Software {
                 Ok(()) => (true, format!("已卸载 {name}")),
                 Err(err) => (false, err),
             };
+            let cleanup = if !install && ok {
+                Some(scan_leftovers(&packages))
+            } else {
+                None
+            };
             let _ = tx.send(JobResult::Action {
                 id,
                 name,
@@ -320,7 +390,29 @@ impl Software {
                 ok,
                 message,
                 installed,
+                cleanup,
             });
+            wake.wake();
+        });
+        ui.request_repaint();
+    }
+
+    fn perform_cleanup(&mut self, id: &str, paths: Vec<PathBuf>, ui: &mut Ui<'_>) {
+        if self.busy.is_some() || paths.is_empty() {
+            return;
+        }
+        self.busy = Some("清理残留".into());
+        self.message.clear();
+        let id = id.to_string();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let wake = ui.waker();
+        thread::spawn(move || {
+            let result = match std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                Some(home) => leftover::execute_cleanup(&PathBuf::from(home), &paths),
+                None => Err("HOME 未设置".into()),
+            };
+            let _ = tx.send(JobResult::Cleaned { id, result });
             wake.wake();
         });
         ui.request_repaint();
@@ -449,6 +541,32 @@ impl Software {
             }
             Some(DetailAction::Install) => self.perform(&app, true, ui),
             Some(DetailAction::Remove) => self.perform(&app, false, ui),
+            Some(DetailAction::TrashLeftovers) => {
+                let paths = match &self.route {
+                    Route::Detail(state) => state
+                        .leftover
+                        .as_ref()
+                        .map(|cleanup| {
+                            cleanup
+                                .candidates
+                                .iter()
+                                .zip(cleanup.selected.iter())
+                                .filter(|(_, selected)| **selected)
+                                .map(|(candidate, _)| candidate.path.clone())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default(),
+                    Route::Catalog => Vec::new(),
+                };
+                if !paths.is_empty() {
+                    self.perform_cleanup(&app.id, paths, ui);
+                }
+            }
+            Some(DetailAction::DismissLeftovers) => {
+                if let Route::Detail(state) = &mut self.route {
+                    state.leftover = None;
+                }
+            }
             None => {}
         }
     }
