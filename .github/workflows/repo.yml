@@ -66,6 +66,7 @@ jobs:
       - name: Collect staged pages artifact
         run: |
           rm -rf -- dist/pages
+          mkdir -p dist
           cp -a /home/builder/work/mote-catalog/dist/pages dist/pages
       - uses: actions/upload-artifact@v4
         with:
