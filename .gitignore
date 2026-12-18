@@ -3,3 +3,14 @@
 /dist/
 __pycache__/
 *.pyc
+
+# macOS / OS metadata
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+.Spotlight-V100
+.Trashes
+.fseventsd
+Thumbs.db
+Desktop.ini
