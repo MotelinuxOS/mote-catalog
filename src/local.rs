@@ -1292,6 +1292,104 @@ pub fn fetch_github(owner_repo: &str, git_ref: Option<&str>) -> Result<FetchResu
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateCheck {
+    pub id: String,
+    pub source: String,
+    pub status: String,
+    pub installed_version: String,
+    pub latest_pkgver: String,
+    pub latest_pkgrel: String,
+    pub latest_pkgbuild_sha256: String,
+    pub upstream_commit: String,
+    pub pkgbuild_changed: Option<bool>,
+    pub version_changed: Option<bool>,
+    pub note: String,
+    pub error: Option<String>,
+}
+
+impl UpdateCheck {
+    fn new(entry: &LocalPackage) -> Self {
+        Self {
+            id: entry.id.clone(),
+            source: entry.source.clone(),
+            status: entry.status.clone(),
+            installed_version: entry.installed_version.clone(),
+            latest_pkgver: String::new(),
+            latest_pkgrel: String::new(),
+            latest_pkgbuild_sha256: String::new(),
+            upstream_commit: String::new(),
+            pkgbuild_changed: None,
+            version_changed: None,
+            note: String::new(),
+            error: None,
+        }
+    }
+
+    fn apply_review(&mut self, entry: &LocalPackage, info: &PkgbuildInfo, commit: String) {
+        self.upstream_commit = commit;
+        self.latest_pkgver = info.pkgver.clone();
+        self.latest_pkgrel = info.pkgrel.clone();
+        self.latest_pkgbuild_sha256 = info.sha256.clone();
+        if !entry.pkgbuild_sha256.is_empty() {
+            self.pkgbuild_changed = Some(!entry.pkgbuild_sha256.eq_ignore_ascii_case(&info.sha256));
+        }
+        if !entry.installed_version.is_empty() && !info.pkgver.is_empty() {
+            let latest = if info.pkgrel.is_empty() {
+                info.pkgver.clone()
+            } else {
+                format!("{}-{}", info.pkgver, info.pkgrel)
+            };
+            self.version_changed = Some(entry.installed_version != latest);
+        }
+    }
+}
+
+/// Read-only update check for local manifest entries. Fetches latest
+/// PKGBUILD metadata from AUR/GitHub cache mirrors; never modifies the
+/// manifest, never executes PKGBUILD and never installs.
+pub fn check_updates() -> Result<Vec<UpdateCheck>, String> {
+    let manifest = load()?;
+    let mut checks = Vec::new();
+    for entry in &manifest.packages {
+        let mut check = UpdateCheck::new(entry);
+        match entry.source.as_str() {
+            "aur" => match fetch_aur(&entry.pkgbase) {
+                Ok(fetched) => match fetched.review {
+                    Some(info) => check.apply_review(entry, &info, fetched.commit),
+                    None => check.error = Some("AUR 最新仓库缺少 PKGBUILD".into()),
+                },
+                Err(err) => check.error = Some(err),
+            },
+            "github" => match fetch_github(&entry.upstream, None) {
+                Ok(fetched) => {
+                    check.upstream_commit = fetched.commit.clone();
+                    match fetched.review {
+                        Some(info) => {
+                            check.apply_review(entry, &info, fetched.commit);
+                        }
+                        None => {
+                            check.note = if fetched.review_error.is_some() {
+                                "仓库 PKGBUILD 无法审阅".into()
+                            } else {
+                                "仓库无 PKGBUILD，需人工检查上游 release".into()
+                            };
+                            if let Some(err) = fetched.review_error {
+                                check.error = Some(err);
+                            }
+                        }
+                    }
+                }
+                Err(err) => check.error = Some(err),
+            },
+            "local" => check.note = "本地来源，无远程检查".into(),
+            other => check.error = Some(format!("未知来源类型：{other}")),
+        }
+        checks.push(check);
+    }
+    Ok(checks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

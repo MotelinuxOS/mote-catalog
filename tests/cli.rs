@@ -660,6 +660,116 @@ exit 0
 }
 
 #[test]
+fn local_check_updates_reports_changes_without_mutating_manifest() {
+    let root = temp_root("local-updates");
+    let config = root.join("config");
+    let cache = root.join("cache");
+    let pkgdir = root.join("pkg");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    write_pkgbuild(&pkgdir);
+    let upstream = root.join("upstream-PKGBUILD");
+    let recorded = fs::read_to_string(pkgdir.join("PKGBUILD")).unwrap();
+    fs::write(&upstream, recorded.replace("pkgver=1.0", "pkgver=2.0")).unwrap();
+    let fake_git = root.join("git");
+    write_script(
+        &fake_git,
+        r#"#!/bin/sh
+if [ "$1" = "clone" ]; then
+  dir=""
+  for a in "$@"; do dir="$a"; done
+  mkdir -p "$dir"
+  cp "$UPSTREAM_PKGBUILD" "$dir/PKGBUILD" || exit 1
+  exit 0
+fi
+if [ "$1" = "-C" ]; then
+  case "$3" in
+    fetch) mkdir -p "$2"; cp "$UPSTREAM_PKGBUILD" "$2/PKGBUILD" || exit 1; exit 0 ;;
+    reset) exit 0 ;;
+    rev-parse) echo "feedfacefeedfacefeedfacefeedfacefeedface" ;;
+  esac
+fi
+exit 0
+"#,
+    );
+    let run = |args: &[&str], upstream_path: &PathBuf| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &root)
+            .env("MOTE_GIT_BIN", &fake_git)
+            .env("UPSTREAM_PKGBUILD", upstream_path)
+            .output()
+            .unwrap()
+    };
+    assert!(run(
+        &[
+            "local",
+            "record",
+            pkgdir.to_str().unwrap(),
+            "--id",
+            "demo",
+            "--source",
+            "aur",
+            "--status",
+            "installed",
+            "--installed-version",
+            "1.0-1",
+        ],
+        &upstream
+    )
+    .status
+    .success());
+    assert!(run(
+        &[
+            "local",
+            "record",
+            pkgdir.to_str().unwrap(),
+            "--id",
+            "localapp",
+            "--source",
+            "local",
+        ],
+        &upstream
+    )
+    .status
+    .success());
+
+    let changed = run(&["local", "check-updates", "--json"], &upstream);
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    let text = String::from_utf8(changed.stdout).unwrap();
+    assert!(text.contains("\"id\":\"demo\""));
+    assert!(text.contains("\"pkgbuild_changed\":true"));
+    assert!(text.contains("\"version_changed\":true"));
+    assert!(text.contains("\"latest_pkgver\":\"2.0\""));
+    assert!(text.contains("\"installed_version\":\"1.0-1\""));
+    assert!(text.contains("\"note\":\"本地来源，无远程检查\""));
+    let manifest = fs::read_to_string(config.join("mote/local-packages.toml")).unwrap();
+    assert!(manifest.contains("status = \"installed\""));
+    assert!(!manifest.contains("status = \"update\""));
+
+    fs::write(&upstream, &recorded).unwrap();
+    let same = run(&["local", "check-updates", "--json"], &upstream);
+    assert!(same.status.success());
+    let text = String::from_utf8(same.stdout).unwrap();
+    assert!(text.contains("\"pkgbuild_changed\":false"));
+    assert!(text.contains("\"version_changed\":false"));
+
+    let missing = root.join("missing-PKGBUILD");
+    let failed = run(&["local", "check-updates", "--json"], &missing);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8(failed.stdout)
+        .unwrap()
+        .contains("\"error\":\""));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn missing_pacman_reports_metadata_error_without_failing_info() {
     let fake = FakePacman::new("missing");
     let output = Command::new(env!("CARGO_BIN_EXE_motectl"))

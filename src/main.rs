@@ -268,6 +268,77 @@ fn print_fetch_result_plain(result: &local::FetchResult) {
     }
 }
 
+fn opt_bool_json(value: Option<bool>) -> String {
+    match value {
+        Some(true) => "true".into(),
+        Some(false) => "false".into(),
+        None => "null".into(),
+    }
+}
+
+fn update_check_json(check: &local::UpdateCheck) -> String {
+    let error = check
+        .error
+        .as_deref()
+        .map(json_escape)
+        .unwrap_or_else(|| "null".into());
+    format!(
+        "{{\"id\":{},\"source\":{},\"status\":{},\"installed_version\":{},\"latest_pkgver\":{},\"latest_pkgrel\":{},\"latest_pkgbuild_sha256\":{},\"upstream_commit\":{},\"pkgbuild_changed\":{},\"version_changed\":{},\"note\":{},\"error\":{}}}",
+        json_escape(&check.id),
+        json_escape(&check.source),
+        json_escape(&check.status),
+        json_escape(&check.installed_version),
+        json_escape(&check.latest_pkgver),
+        json_escape(&check.latest_pkgrel),
+        json_escape(&check.latest_pkgbuild_sha256),
+        json_escape(&check.upstream_commit),
+        opt_bool_json(check.pkgbuild_changed),
+        opt_bool_json(check.version_changed),
+        json_escape(&check.note),
+        error
+    )
+}
+
+fn print_update_check_plain(check: &local::UpdateCheck) {
+    let changed = match check.pkgbuild_changed {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let version = match check.version_changed {
+        Some(true) => "changed",
+        Some(false) => "same",
+        None => "unknown",
+    };
+    let latest = if check.latest_pkgver.is_empty() {
+        "-".to_string()
+    } else if check.latest_pkgrel.is_empty() {
+        check.latest_pkgver.clone()
+    } else {
+        format!("{}-{}", check.latest_pkgver, check.latest_pkgrel)
+    };
+    println!(
+        "{}\t{}\tstatus={}\tinstalled={}\tlatest={}\tpkgbuild_changed={}\tversion={}",
+        check.id,
+        check.source,
+        check.status,
+        if check.installed_version.is_empty() {
+            "-"
+        } else {
+            &check.installed_version
+        },
+        latest,
+        changed,
+        version
+    );
+    if !check.note.is_empty() {
+        println!("  note: {}", check.note);
+    }
+    if let Some(err) = &check.error {
+        println!("  error: {err}");
+    }
+}
+
 fn require_one<'a>(positionals: &'a [String], name: &str) -> Result<&'a str, String> {
     match positionals {
         [only] => Ok(only.as_str()),
@@ -460,6 +531,26 @@ fn run_local(args: &[&str], json: bool) -> Result<(), String> {
                 );
             } else {
                 println!("removed {} from {}", removed.id, manifest_file.display());
+            }
+            Ok(())
+        }
+        "check-updates" => {
+            let checks = local::check_updates()?;
+            let had_error = checks.iter().any(|c| c.error.is_some());
+            if json {
+                let items = checks
+                    .iter()
+                    .map(update_check_json)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!("{{\"entries\":[{}]}}", items);
+            } else {
+                for check in &checks {
+                    print_update_check_plain(check);
+                }
+            }
+            if had_error {
+                return Err("部分条目更新检查失败".into());
             }
             Ok(())
         }
