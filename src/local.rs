@@ -337,7 +337,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     h.iter().map(|v| format!("{v:08x}")).collect()
 }
 
-fn strip_comment(line: &str) -> String {
+pub(crate) fn strip_comment(line: &str) -> String {
     let mut out = String::new();
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -453,6 +453,7 @@ pub struct PkgbuildInfo {
     pub makedepends: Vec<String>,
     pub licenses: Vec<String>,
     pub sources: Vec<String>,
+    pub risk: crate::risk::RiskAssessment,
 }
 
 pub fn resolve_pkgbuild(path: &Path) -> Result<PathBuf, String> {
@@ -540,16 +541,24 @@ pub fn review_pkgbuild(path: &Path) -> Result<PkgbuildInfo, String> {
     if pkgbase.is_empty() {
         return Err("PKGBUILD 缺少 pkgbase/pkgname".into());
     }
+    let pkgver = first("pkgver");
+    let pkgrel = first("pkgrel");
+    let depends = values.remove("depends").unwrap_or_default();
+    let makedepends = values.remove("makedepends").unwrap_or_default();
+    let licenses = values.remove("license").unwrap_or_default();
+    let sources = values.remove("source").unwrap_or_default();
+    let risk = crate::risk::assess_pkgbuild(&text, &sources);
     Ok(PkgbuildInfo {
         file: file.display().to_string(),
         sha256: sha256_hex(&bytes),
         pkgbase,
-        pkgver: first("pkgver"),
-        pkgrel: first("pkgrel"),
-        depends: values.remove("depends").unwrap_or_default(),
-        makedepends: values.remove("makedepends").unwrap_or_default(),
-        licenses: values.remove("license").unwrap_or_default(),
-        sources: values.remove("source").unwrap_or_default(),
+        pkgver,
+        pkgrel,
+        depends,
+        makedepends,
+        licenses,
+        sources,
+        risk,
     })
 }
 

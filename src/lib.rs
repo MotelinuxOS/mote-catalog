@@ -6,6 +6,7 @@ use std::{
 };
 
 pub mod local;
+pub mod risk;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

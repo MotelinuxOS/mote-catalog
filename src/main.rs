@@ -147,9 +147,32 @@ fn print_local_package_line(pkg: &LocalPackage) {
     );
 }
 
+fn risk_json(risk: &mote_catalog::risk::RiskAssessment) -> String {
+    let findings = risk
+        .findings
+        .iter()
+        .map(|finding| {
+            format!(
+                "{{\"rule\":{},\"severity\":{},\"line\":{},\"excerpt\":{},\"message\":{}}}",
+                json_escape(&finding.rule),
+                json_escape(finding.severity.as_str()),
+                finding.line,
+                json_escape(&finding.excerpt),
+                json_escape(&finding.message)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"level\":{},\"findings\":[{}]}}",
+        json_escape(risk.level.as_str()),
+        findings
+    )
+}
+
 fn pkgbuild_info_json(info: &local::PkgbuildInfo) -> String {
     format!(
-        "{{\"file\":{},\"sha256\":{},\"pkgbase\":{},\"pkgver\":{},\"pkgrel\":{},\"depends\":{},\"makedepends\":{},\"licenses\":{},\"sources\":{}}}",
+        "{{\"file\":{},\"sha256\":{},\"pkgbase\":{},\"pkgver\":{},\"pkgrel\":{},\"depends\":{},\"makedepends\":{},\"licenses\":{},\"sources\":{},\"risk\":{}}}",
         json_escape(&info.file),
         json_escape(&info.sha256),
         json_escape(&info.pkgbase),
@@ -158,7 +181,8 @@ fn pkgbuild_info_json(info: &local::PkgbuildInfo) -> String {
         json_string_list(&info.depends),
         json_string_list(&info.makedepends),
         json_string_list(&info.licenses),
-        json_string_list(&info.sources)
+        json_string_list(&info.sources),
+        risk_json(&info.risk)
     )
 }
 
@@ -234,6 +258,23 @@ fn print_pkgbuild_info_plain(info: &local::PkgbuildInfo) {
     println!("makedepends: {}", info.makedepends.join(" "));
     println!("license: {}", info.licenses.join(" "));
     println!("source: {}", info.sources.join(" "));
+    println!(
+        "risk: {} ({})",
+        info.risk.level.as_str(),
+        info.risk.level.label()
+    );
+    for finding in &info.risk.findings {
+        println!(
+            "  finding: {} [{}] line {}: {}",
+            finding.rule,
+            finding.severity.as_str(),
+            finding.line,
+            finding.message
+        );
+        if !finding.excerpt.is_empty() {
+            println!("    {}", finding.excerpt);
+        }
+    }
 }
 
 fn fetch_result_json(result: &local::FetchResult) -> String {

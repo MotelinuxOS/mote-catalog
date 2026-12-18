@@ -255,6 +255,8 @@ fn review_record_and_remove_manage_manifest() {
     assert!(text.contains("\"pkgbase\":\"demo\""));
     assert!(text.contains("\"depends\":[\"foo>=1\",\"bar\"]"));
     assert!(text.contains("\"sha256\":\""));
+    assert!(text.contains("\"risk\":{\"level\":\"medium\""));
+    assert!(text.contains("\"rule\":\"missing-checksums\""));
 
     let record = run(&[
         "local",

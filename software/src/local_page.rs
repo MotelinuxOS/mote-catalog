@@ -3,7 +3,10 @@
 
 use crate::tag;
 use cpui::{IconName as Icon, Ui};
-use mote_catalog::local::{self, LocalPackage, PkgbuildInfo};
+use mote_catalog::{
+    local::{self, LocalPackage, PkgbuildInfo},
+    risk::RiskLevel,
+};
 use std::{fs, path::PathBuf};
 
 pub struct LocalState {
@@ -112,6 +115,7 @@ fn demo_info() -> PkgbuildInfo {
         makedepends: Vec::new(),
         licenses: vec!["MIT".into()],
         sources: Vec::new(),
+        risk: Default::default(),
     }
 }
 
@@ -229,6 +233,47 @@ pub fn view(ui: &mut Ui<'_>, state: &LocalState) -> Option<LocalAction> {
                                 .text_sm()
                                 .muted();
                         }
+                    });
+                    ui.card().w_fill().p(14).gap(6).children(|ui| {
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.text("第三方来源风险（固定规则）").text_sm().muted();
+                            ui.spacer();
+                            tag(
+                                ui,
+                                &format!("风险{}", info.risk.level.label()),
+                                !matches!(info.risk.level, RiskLevel::Low),
+                            );
+                        });
+                        ui.text(format!(
+                            "等级：{}（{}） · 发现 {} 条",
+                            info.risk.level.label(),
+                            info.risk.level.as_str(),
+                            info.risk.findings.len()
+                        ))
+                        .font_medium();
+                        if info.risk.findings.is_empty() {
+                            ui.text("固定规则未发现中/高风险信号；低风险不等于安全保证。")
+                                .muted()
+                                .text_sm();
+                        }
+                        for finding in &info.risk.findings {
+                            ui.text(format!(
+                                "[{}] {} 第 {} 行：{}",
+                                finding.severity.as_str(),
+                                finding.rule,
+                                finding.line,
+                                finding.message
+                            ))
+                            .text_sm();
+                            if !finding.excerpt.is_empty() {
+                                ui.text(format!("  {}", finding.excerpt))
+                                    .muted()
+                                    .text_sm();
+                            }
+                        }
+                        ui.text("仅按固定规则定级并引用 PKGBUILD 原文；不调用模型、不执行代码。")
+                            .muted()
+                            .text_sm();
                     });
                 }
                 ui.text("PKGBUILD（已审阅快照）").font_medium();
