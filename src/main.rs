@@ -223,6 +223,51 @@ fn print_pkgbuild_info_plain(info: &local::PkgbuildInfo) {
     println!("source: {}", info.sources.join(" "));
 }
 
+fn fetch_result_json(result: &local::FetchResult) -> String {
+    let pkgbuild = result
+        .pkgbuild
+        .as_deref()
+        .map(json_escape)
+        .unwrap_or_else(|| "null".into());
+    let review = result
+        .review
+        .as_ref()
+        .map(pkgbuild_info_json)
+        .unwrap_or_else(|| "null".into());
+    let review_error = result
+        .review_error
+        .as_deref()
+        .map(json_escape)
+        .unwrap_or_else(|| "null".into());
+    format!(
+        "{{\"source\":{},\"name\":{},\"directory\":{},\"commit\":{},\"pkgbuild\":{},\"review\":{},\"review_error\":{}}}",
+        json_escape(&result.source),
+        json_escape(&result.name),
+        json_escape(&result.directory),
+        json_escape(&result.commit),
+        pkgbuild,
+        review,
+        review_error
+    )
+}
+
+fn print_fetch_result_plain(result: &local::FetchResult) {
+    println!("source: {}", result.source);
+    println!("name: {}", result.name);
+    println!("directory: {}", result.directory);
+    println!("commit: {}", result.commit);
+    if let Some(path) = &result.pkgbuild {
+        println!("pkgbuild: {path}");
+    } else {
+        println!("pkgbuild: none");
+    }
+    if let Some(info) = &result.review {
+        print_pkgbuild_info_plain(info);
+    } else if let Some(err) = &result.review_error {
+        println!("review_error: {err}");
+    }
+}
+
 fn require_one<'a>(positionals: &'a [String], name: &str) -> Result<&'a str, String> {
     match positionals {
         [only] => Ok(only.as_str()),
@@ -242,6 +287,7 @@ fn run_local(args: &[&str], json: bool) -> Result<(), String> {
     let mut reviewed = false;
     let mut dry_run = false;
     let mut offline = false;
+    let mut git_ref: Option<String> = None;
     let mut index = 1usize;
     while index < args.len() {
         match args[index] {
@@ -250,7 +296,8 @@ fn run_local(args: &[&str], json: bool) -> Result<(), String> {
             | "--upstream"
             | "--status"
             | "--installed-version"
-            | "--artifact-sha256" => {
+            | "--artifact-sha256"
+            | "--ref" => {
                 let flag = args[index];
                 index += 1;
                 let value = args
@@ -264,6 +311,7 @@ fn run_local(args: &[&str], json: bool) -> Result<(), String> {
                     "--status" => status = Some(value),
                     "--installed-version" => installed_version = Some(value),
                     "--artifact-sha256" => artifact_sha256 = Some(value),
+                    "--ref" => git_ref = Some(value),
                     _ => unreachable!(),
                 }
             }
@@ -412,6 +460,26 @@ fn run_local(args: &[&str], json: bool) -> Result<(), String> {
                 );
             } else {
                 println!("removed {} from {}", removed.id, manifest_file.display());
+            }
+            Ok(())
+        }
+        "fetch-aur" => {
+            let pkgbase = require_one(&positionals, "local fetch-aur")?;
+            let result = local::fetch_aur(pkgbase)?;
+            if json {
+                println!("{}", fetch_result_json(&result));
+            } else {
+                print_fetch_result_plain(&result);
+            }
+            Ok(())
+        }
+        "fetch-github" => {
+            let repo = require_one(&positionals, "local fetch-github")?;
+            let result = local::fetch_github(repo, git_ref.as_deref())?;
+            if json {
+                println!("{}", fetch_result_json(&result));
+            } else {
+                print_fetch_result_plain(&result);
             }
             Ok(())
         }

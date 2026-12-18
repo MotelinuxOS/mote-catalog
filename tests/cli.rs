@@ -558,6 +558,108 @@ fn local_install_previews_and_installs_with_verified_artifact() {
 }
 
 #[test]
+fn local_fetch_aur_and_github_are_non_executing() {
+    let root = temp_root("local-fetch");
+    let config = root.join("config");
+    let cache = root.join("cache");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let fake_git = root.join("git");
+    write_script(
+        &fake_git,
+        r#"#!/bin/sh
+if [ "$1" = "clone" ]; then
+  dir=""
+  is_github=0
+  for a in "$@"; do
+    dir="$a"
+    case "$a" in *github.com*) is_github=1;; esac
+  done
+  mkdir -p "$dir"
+  if [ "$is_github" = 1 ]; then
+    echo repo > "$dir/README.md"
+  else
+    printf 'pkgbase=demo\npkgver=1.0\npkgrel=1\ndepends=(git)\n' > "$dir/PKGBUILD"
+  fi
+  exit 0
+fi
+if [ "$1" = "-C" ]; then
+  dir="$2"
+  case "$3" in
+    fetch)
+      mkdir -p "$dir"
+      if [ ! -f "$dir/PKGBUILD" ] && [ ! -f "$dir/README.md" ]; then
+        printf 'pkgbase=demo\n' > "$dir/PKGBUILD"
+      fi
+      exit 0 ;;
+    reset) exit 0 ;;
+    rev-parse) echo "0123456789abcdef0123456789abcdef01234567"; exit 0 ;;
+  esac
+fi
+exit 0
+"#,
+    );
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &root)
+            .env("MOTE_GIT_BIN", &fake_git)
+            .output()
+            .unwrap()
+    };
+
+    let aur = run(&["local", "fetch-aur", "demo", "--json"]);
+    assert!(
+        aur.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aur.stderr)
+    );
+    let text = String::from_utf8(aur.stdout).unwrap();
+    assert!(text.contains("\"source\":\"aur\""));
+    assert!(text.contains("\"commit\":\"0123456789abcdef0123456789abcdef01234567\""));
+    assert!(text.contains("\"review\":{\"file\":"));
+    assert!(text.contains("\"pkgbase\":\"demo\""));
+    assert!(cache.join("mote/local-sources/aur/demo/PKGBUILD").is_file());
+
+    // Repeated fetch updates the cache directory through fetch/reset.
+    let again = run(&["local", "fetch-aur", "demo"]);
+    assert!(again.status.success());
+    assert!(String::from_utf8(again.stdout)
+        .unwrap()
+        .contains("pkgbase: demo"));
+
+    let invalid = run(&["local", "fetch-aur", "../evil"]);
+    assert!(!invalid.status.success());
+
+    let github = run(&[
+        "local",
+        "fetch-github",
+        "owner/demo",
+        "--ref",
+        "v1.0",
+        "--json",
+    ]);
+    assert!(
+        github.status.success(),
+        "{}",
+        String::from_utf8_lossy(&github.stderr)
+    );
+    let text = String::from_utf8(github.stdout).unwrap();
+    assert!(text.contains("\"source\":\"github\""));
+    assert!(text.contains("\"pkgbuild\":null"));
+    assert!(text.contains("\"review\":null"));
+    assert!(cache
+        .join("mote/local-sources/github/owner/demo/README.md")
+        .is_file());
+
+    let bad_ref = run(&["local", "fetch-github", "owner/demo", "--ref", "-bad"]);
+    assert!(!bad_ref.status.success());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn missing_pacman_reports_metadata_error_without_failing_info() {
     let fake = FakePacman::new("missing");
     let output = Command::new(env!("CARGO_BIN_EXE_motectl"))

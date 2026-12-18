@@ -1104,6 +1104,194 @@ pub fn install_local(id: &str, dry_run: bool) -> Result<LocalInstallResult, Stri
     Ok(result)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchResult {
+    pub source: String,
+    pub name: String,
+    pub directory: String,
+    pub commit: String,
+    pub pkgbuild: Option<String>,
+    pub review: Option<PkgbuildInfo>,
+    pub review_error: Option<String>,
+}
+
+fn valid_ref(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+}
+
+fn git_bin() -> Result<PathBuf, String> {
+    let git = env::var_os("MOTE_GIT_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("git"));
+    if git.is_absolute() {
+        ensure_executable(&git)
+    } else {
+        find_in_path(&git.to_string_lossy()).ok_or_else(|| "未找到 git".to_string())
+    }
+}
+
+fn run_git(git: &Path, args: &[String], cwd: Option<&Path>) -> Result<String, String> {
+    let mut command = Command::new(git);
+    command
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+    let output = command.output().map_err(|e| format!("无法运行 git：{e}"))?;
+    if !output.status.success() {
+        let mut text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let mut tail: String = text.trim().chars().rev().take(400).collect();
+        tail = tail.chars().rev().collect();
+        text.clear();
+        return Err(format!("git 失败：{tail}"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn fetch_repo(url: &str, dir: &Path, git_ref: Option<&str>) -> Result<String, String> {
+    let git = git_bin()?;
+    if let Some(meta) = fs::symlink_metadata(dir).ok() {
+        if meta.file_type().is_symlink() {
+            return Err(format!("缓存目录不能是符号链接：{}", dir.display()));
+        }
+        if !meta.is_dir() {
+            return Err(format!("缓存路径不是目录：{}", dir.display()));
+        }
+    }
+    if !dir.exists() {
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("无法创建 {}：{e}", parent.display()))?;
+        }
+        let mut args = vec!["clone".to_string(), "--depth".to_string(), "1".to_string()];
+        if let Some(r) = git_ref {
+            args.push("--branch".into());
+            args.push(r.to_string());
+        }
+        args.push(url.to_string());
+        args.push(dir.display().to_string());
+        if let Err(err) = run_git(&git, &args, None) {
+            let _ = fs::remove_dir_all(dir);
+            return Err(err);
+        }
+    } else {
+        let mut args = vec![
+            "-C".to_string(),
+            dir.display().to_string(),
+            "fetch".to_string(),
+            "--depth".to_string(),
+            "1".to_string(),
+            "origin".to_string(),
+        ];
+        if let Some(r) = git_ref {
+            args.push(r.to_string());
+        }
+        run_git(&git, &args, None)?;
+        run_git(
+            &git,
+            &[
+                "-C".to_string(),
+                dir.display().to_string(),
+                "reset".to_string(),
+                "--hard".to_string(),
+                "FETCH_HEAD".to_string(),
+            ],
+            None,
+        )?;
+    }
+    let commit = run_git(
+        &git,
+        &[
+            "-C".to_string(),
+            dir.display().to_string(),
+            "rev-parse".to_string(),
+            "HEAD".to_string(),
+        ],
+        None,
+    )?;
+    Ok(commit.trim().to_string())
+}
+
+fn sources_root() -> Result<PathBuf, String> {
+    Ok(cache_home()?.join("mote/local-sources"))
+}
+
+/// Fetch an AUR PKGBUILD repository into the user cache for review.
+/// Never executes PKGBUILD or writes the manifest.
+pub fn fetch_aur(pkgbase: &str) -> Result<FetchResult, String> {
+    if !valid_name(pkgbase) {
+        return Err(format!("AUR 包名无效：{pkgbase:?}"));
+    }
+    let dir = sources_root()?.join("aur").join(pkgbase);
+    let url = format!("https://aur.archlinux.org/{pkgbase}.git");
+    let commit = fetch_repo(&url, &dir, None)?;
+    let pkgbuild = dir.join("PKGBUILD");
+    match resolve_pkgbuild(&pkgbuild) {
+        Ok(path) => {
+            let info = review_pkgbuild(&path)?;
+            Ok(FetchResult {
+                source: "aur".into(),
+                name: pkgbase.to_string(),
+                directory: dir.display().to_string(),
+                commit,
+                pkgbuild: Some(path.display().to_string()),
+                review: Some(info),
+                review_error: None,
+            })
+        }
+        Err(err) => Err(format!("AUR 仓库缺少可审阅的 PKGBUILD：{err}")),
+    }
+}
+
+/// Fetch a GitHub repository for local PKGBUILD review (no asset guessing).
+pub fn fetch_github(owner_repo: &str, git_ref: Option<&str>) -> Result<FetchResult, String> {
+    if !valid_upstream(owner_repo) {
+        return Err(format!("GitHub 仓库必须是 owner/repo：{owner_repo:?}"));
+    }
+    if let Some(r) = git_ref {
+        if !valid_ref(r) {
+            return Err(format!("无效的 git ref：{r:?}"));
+        }
+    }
+    let (owner, repo) = owner_repo.split_once('/').unwrap();
+    let dir = sources_root()?.join("github").join(owner).join(repo);
+    let url = format!("https://github.com/{owner_repo}.git");
+    let commit = fetch_repo(&url, &dir, git_ref)?;
+    let pkgbuild = dir.join("PKGBUILD");
+    let (pkgbuild, review, review_error) = if pkgbuild.is_file() {
+        match review_pkgbuild(&pkgbuild) {
+            Ok(info) => (Some(pkgbuild.display().to_string()), Some(info), None),
+            Err(err) => (Some(pkgbuild.display().to_string()), None, Some(err)),
+        }
+    } else {
+        (None, None, None)
+    };
+    Ok(FetchResult {
+        source: "github".into(),
+        name: owner_repo.to_string(),
+        directory: dir.display().to_string(),
+        commit,
+        pkgbuild,
+        review,
+        review_error,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
