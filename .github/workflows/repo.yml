@@ -30,29 +30,42 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ${{ github.repository_owner }}/mote-destop
+          path: mote-destop-src
+          token: ${{ secrets.MOTE_DESTTOP_READ_TOKEN || github.token }}
+          persist-credentials: false
       - name: Import signing key and stage source
         env:
           MOTE_GPG_PRIVATE_KEY: ${{ secrets.MOTE_GPG_PRIVATE_KEY }}
         run: |
           set -eu
           [ -n "$MOTE_GPG_PRIVATE_KEY" ] || { echo "missing MOTE_GPG_PRIVATE_KEY in the protected release environment" >&2; exit 1; }
-          install -d -m 700 -o builder -g builder /home/builder/.gnupg /home/builder/project
+          install -d -m 700 -o builder -g builder /home/builder/.gnupg /home/builder/work/mote-catalog /home/builder/work/mote-destop
           printf '%s\n' "$MOTE_GPG_PRIVATE_KEY" | runuser -u builder -- env HOME=/home/builder gpg --batch --import
           key_id=$(runuser -u builder -- env HOME=/home/builder gpg --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')
           [ -n "$key_id" ] || { echo "no secret key found after import" >&2; exit 1; }
           echo "MOTE_SIGN_KEY=$key_id" >> "$GITHUB_ENV"
-          tar --exclude=.git --exclude=target --exclude=software/target -cf - . \
-            | runuser -u builder -- tar -xf - -C /home/builder/project
+          tar --exclude=.git --exclude=target --exclude='*/target' --exclude=software/target -cf - . \
+            | runuser -u builder -- tar -xf - -C /home/builder/work/mote-catalog
+          tar -C mote-destop-src --exclude=.git --exclude=target --exclude='*/target' -cf - . \
+            | runuser -u builder -- tar -xf - -C /home/builder/work/mote-destop
       - name: Build, sign, verify and stage static repository
         run: |
           set -eu
           runuser -u builder -- env HOME=/home/builder MOTE_SIGN_KEY="$MOTE_SIGN_KEY" \
-            bash -c 'cd /home/builder/project
+            bash -c 'cd /home/builder/work/mote-catalog
               cargo test --locked
               (cd software && cargo test --locked)
-              scripts/build-packages.sh
-              scripts/verify-repo.sh dist/repo/x86_64
-              scripts/stage-pages.sh dist/repo/x86_64 dist/pages'
+              ../mote-destop/scripts/build-packages.sh
+              scripts/verify-repo.sh ../mote-destop/dist/repo/x86_64
+              scripts/stage-pages.sh ../mote-destop/dist/repo/x86_64 dist/pages
+              gpg --batch --armor --export "$MOTE_SIGN_KEY" > dist/pages/x86_64/mote-keyring.asc'
+      - name: Collect staged pages artifact
+        run: |
+          rm -rf -- dist/pages
+          cp -a /home/builder/work/mote-catalog/dist/pages dist/pages
       - uses: actions/upload-artifact@v4
         with:
           name: pages-artifact

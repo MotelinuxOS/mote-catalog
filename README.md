@@ -63,7 +63,7 @@ cargo run --locked -- plan foot kitty
 | 工作流 | 触发 | 行为 |
 | --- | --- | --- |
 | `ci.yml` | push main / PR / 手动 | Arch 容器内以非特权 `builder` 运行两套 `cargo test --locked`、脚本语法/配置检查、未签名构包、`verify-repo.sh --unsigned`、`stage-pages.sh`，上传未签名产物 |
-| `repo.yml` | `v*` tag / main 手动 | `release` 受保护环境：从 `MOTE_GPG_PRIVATE_KEY` 导入临时 keyring，构包并 `makepkg --sign`/`repo-add --sign`，校验所有签名，暂存无符号链接的 Pages 目录，由官方 `actions/deploy-pages` 发布到 GitHub Pages；在 job summary 输出 `Server = <page_url>/x86_64` |
+| `repo.yml` | `v*` tag / main 手动 | `release` 受保护环境：从 `MOTE_GPG_PRIVATE_KEY` 导入临时 keyring，检出 sibling `mote-destop`，构建并 `makepkg --sign`/`repo-add --sign` 全部 Mote 包（含 `mote-destop` 的 branding/session/desktop/settings/software 等），校验所有签名，暂存无符号链接的 Pages 目录，由官方 `actions/deploy-pages` 发布到 GitHub Pages，并导出 `mote-keyring.asc`；在 job summary 输出 `Server = <page_url>/x86_64` |
 | `upstream.yml` | 每日定时 / 手动 | 读取 `upstream.toml`，通过 GitHub API 查询上游最新 release，比较 `packages/<pkg>/PKGBUILD` 的 `pkgver` 或配置版本；创建/更新/关闭 `[upstream] <id> 上游更新` issue |
 
 工作流事实依据（2026-12-18 查阅官方 README）：`actions/deploy-pages@v4` 输出 `page_url`，部署 job 需 `pages: write` 与 `id-token: write` 并绑定 `github-pages` environment；`actions/upload-pages-artifact@v3` 要求上传目录不含符号链接或硬链接；`actions/upload-artifact@v4` 会丢失可执行位，因此发布阶段用目录内容传输，Pages 只承载只读仓库文件。
@@ -71,9 +71,9 @@ cargo run --locked -- plan foot kitty
 **仓库维护者一次性设置**
 
 1. 仓库 Settings → Pages → Source 选择 **GitHub Actions**。
-2. Settings → Environments 创建 `release` 并配置 required reviewers；只在该环境设置 `MOTE_GPG_PRIVATE_KEY` secret（专用无口令签名子密钥；私钥只存受保护环境 secret，不入库/镜像/日志）。若使用带口令密钥，需要在构包前额外配置 gpg-agent，当前工作流未附带该配置。
+2. Settings → Environments 创建 `release` 并配置 required reviewers；只在该环境设置 `MOTE_GPG_PRIVATE_KEY` secret（专用无口令签名子密钥；私钥只存受保护环境 secret，不入库/镜像/日志）。若使用带口令密钥，需要在构包前额外配置 gpg-agent，当前工作流未附带该配置。若 `mote-destop` 仍为私有仓库，还需提供只读权限的 `MOTE_DESTTOP_READ_TOKEN` secret 供工作流检出 sibling；公开后可回退到默认 token。
 3. 公钥通过后续 `mote-keyring` 包分发，并在 pacman `SigLevel = Required DatabaseOptional` 下验证；不要使用 `SigLevel = Never`。
-4. 生成静态仓库 URL 后，由安装/仓库配置阶段决定何时在目标系统加入 `[mote]`（当前安装器仍保持目标 `pacman.conf` 仅官方仓库）。
+4. 生成静态仓库 URL 后，由安装/仓库配置阶段决定何时在目标系统加入 `[mote]`（当前安装器默认只写官方仓库；设置 GitHub 变量 `MOTE_REPO_URL` 后，预览镜像构建会把它注入目标配置，见 `Mote-destop/docs/system/first-experience.md`）。
 
 **上游检测的安全边界**：`upstream.yml` 只创建/更新 issue，不下载上游二进制、不自动写 PKGBUILD、不自动签名。上游发布标签、资产名、许可证与 SHA256 必须人工核对后进入 `packages/<name>/PKGBUILD`；提交并打 tag 后才走 `repo.yml` 的构包、测试、签名与发布。当前 `upstream.toml` 跟踪 `borgbase/vykar`（其 `catalog.toml` 条目仍为 `pending`，直到完成核实、打包、签名与审核）。
 

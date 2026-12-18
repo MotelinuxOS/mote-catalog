@@ -39,12 +39,12 @@ for pkgdir in "$ROOT"/packages/*/; do
     cp "$pkgdir/PKGBUILD" "$work/PKGBUILD"
     case "$pkgname" in
         mote-software)
-            cp "$pkgdir/MOTE-LICENSE.txt" "$work/"
-            mkdir -p "$work/software"
-            cp -a "$ROOT/Cargo.toml" "$ROOT/catalog.toml" "$ROOT/src" "$work/"
+            mkdir -p "$work/catalog/software"
+            cp "$pkgdir/MOTE-LICENSE.txt" "$work/catalog/"
+            cp -a "$ROOT/Cargo.toml" "$ROOT/catalog.toml" "$ROOT/src" "$work/catalog/"
             cp -a "$ROOT/software/Cargo.toml" "$ROOT/software/Cargo.lock" \
                 "$ROOT/software/src" "$ROOT/software/assets" \
-                "$ROOT/software/mote-software.desktop" "$work/software/"
+                "$ROOT/software/mote-software.desktop" "$work/catalog/software/"
             ;;
         *)
             cp -a "$pkgdir/." "$work/"

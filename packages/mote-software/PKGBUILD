@@ -12,15 +12,15 @@ source=()
 sha256sums=()
 
 build() {
-    cd "$startdir/software"
+    cd "$startdir/catalog/software"
     cargo build --release --locked
 }
 
 package() {
-    install -Dm644 "$startdir/MOTE-LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/MOTE-LICENSE.txt"
-    install -Dm755 "$startdir/software/target/release/mote-software" "$pkgdir/usr/bin/mote-software"
-    install -Dm644 "$startdir/software/mote-software.desktop" \
+    install -Dm644 "$startdir/catalog/MOTE-LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/MOTE-LICENSE.txt"
+    install -Dm755 "$startdir/catalog/software/target/release/mote-software" "$pkgdir/usr/bin/mote-software"
+    install -Dm644 "$startdir/catalog/software/mote-software.desktop" \
         "$pkgdir/usr/share/applications/mote-software.desktop"
-    install -Dm644 "$startdir/software/assets/mote.png" \
+    install -Dm644 "$startdir/catalog/software/assets/mote.png" \
         "$pkgdir/usr/share/icons/hicolor/72x72/apps/mote-software.png"
 }
