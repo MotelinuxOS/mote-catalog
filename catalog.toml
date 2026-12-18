@@ -1,0 +1,47 @@
+[[apps]]
+id = "vykar"
+name = "Vykar"
+description = "增量备份与数据恢复"
+provides = "backup"
+source = "mote"
+packages = ["vykar", "vykar-gui"]
+previews = ["vykar-overview", "vykar-restore"]
+pending = true
+
+[[apps]]
+id = "restic"
+name = "Restic"
+description = "命令行备份与恢复"
+provides = "backup"
+source = "extra"
+packages = ["restic"]
+previews = ["restic-backup", "restic-restore"]
+
+[[apps]]
+id = "foot"
+name = "Foot"
+description = "轻量 Wayland 终端"
+provides = "terminal"
+source = "extra"
+packages = ["foot"]
+previews = ["foot-terminal", "foot-config"]
+recommended = true
+
+[[apps]]
+id = "kitty"
+name = "Kitty"
+description = "GPU 加速终端"
+provides = "terminal"
+source = "extra"
+packages = ["kitty"]
+previews = ["kitty-terminal", "kitty-layout"]
+
+[[apps]]
+id = "thunar"
+name = "Thunar"
+description = "文件管理器"
+provides = "file-manager"
+source = "extra"
+packages = ["thunar"]
+previews = ["thunar-files", "thunar-places"]
+recommended = true

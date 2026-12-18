@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Non-network repository checks used by CI and local development.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+fail() { echo "catalog-checks: FAIL: $*" >&2; exit 1; }
+
+command -v cargo >/dev/null || fail "cargo not found"
+[ -f MOTE-LICENSE.txt ] || fail "missing MOTE-LICENSE.txt"
+[ -f packages/mote-software/MOTE-LICENSE.txt ] || fail "missing software package license"
+cmp -s MOTE-LICENSE.txt packages/mote-software/MOTE-LICENSE.txt || fail "Mote license copies differ"
+grep -q "LicenseRef-Mote-1.0" packages/mote-software/PKGBUILD || fail "software PKGBUILD license field missing"
+cargo test --locked
+(cd software && cargo test --locked)
+
+bash -n scripts/build-packages.sh scripts/verify-repo.sh scripts/stage-pages.sh \
+    packages/mote-software/PKGBUILD tests/check.sh
+python3 -m py_compile scripts/check-upstreams.py
+python3 scripts/check-upstreams.py --check-config
+
+# Catalog invariants beyond the Rust parser.
+python3 - <<'PY'
+import pathlib, tomllib
+root = pathlib.Path(".")
+catalog = tomllib.loads((root / "catalog.toml").read_text())
+apps = catalog["apps"]
+ids = {a["id"] for a in apps}
+assert len(ids) == len(apps), "duplicate catalog id"
+for app in apps:
+    assert app["source"] in {"core", "extra", "mote"}, app["id"]
+    assert app["packages"], app["id"]
+print(f"catalog OK: {len(apps)} apps")
+PY
+
+echo "OK: catalog checks"

@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "mote-software"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "mote-software"
+path = "src/main.rs"
+
+[dependencies]
+mote-catalog = { path = ".." }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "ac063fe8fe0485dc99844cfed22c4166476e51e1" }
+
+[dev-dependencies]
+cpui-test = { git = "https://github.com/DEEIX-AI/cpui", rev = "ac063fe8fe0485dc99844cfed22c4166476e51e1" }

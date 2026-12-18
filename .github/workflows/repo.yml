@@ -1,0 +1,95 @@
+name: Software repository
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  signed:
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: release
+    container:
+      image: archlinux:base-devel
+      options: --privileged
+    steps:
+      - name: Prepare disposable Arch environment
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rust gnupg libarchive
+          useradd -m builder
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Import signing key and stage source
+        env:
+          MOTE_GPG_PRIVATE_KEY: ${{ secrets.MOTE_GPG_PRIVATE_KEY }}
+        run: |
+          set -eu
+          [ -n "$MOTE_GPG_PRIVATE_KEY" ] || { echo "missing MOTE_GPG_PRIVATE_KEY in the protected release environment" >&2; exit 1; }
+          install -d -m 700 -o builder -g builder /home/builder/.gnupg /home/builder/project
+          printf '%s\n' "$MOTE_GPG_PRIVATE_KEY" | runuser -u builder -- env HOME=/home/builder gpg --batch --import
+          key_id=$(runuser -u builder -- env HOME=/home/builder gpg --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')
+          [ -n "$key_id" ] || { echo "no secret key found after import" >&2; exit 1; }
+          echo "MOTE_SIGN_KEY=$key_id" >> "$GITHUB_ENV"
+          tar --exclude=.git --exclude=target --exclude=software/target -cf - . \
+            | runuser -u builder -- tar -xf - -C /home/builder/project
+      - name: Build, sign, verify and stage static repository
+        run: |
+          set -eu
+          runuser -u builder -- env HOME=/home/builder MOTE_SIGN_KEY="$MOTE_SIGN_KEY" \
+            bash -c 'cd /home/builder/project
+              cargo test --locked
+              (cd software && cargo test --locked)
+              scripts/build-packages.sh
+              scripts/verify-repo.sh dist/repo/x86_64
+              scripts/stage-pages.sh dist/repo/x86_64 dist/pages'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pages-artifact
+          path: dist/pages/
+
+  deploy:
+    needs: signed
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pages-artifact
+          path: pages
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Record static repository server URL
+        run: |
+          url="${{ steps.deployment.outputs.page_url }}"
+          url="${url%/}"
+          {
+            echo "### Mote static package repository"
+            echo ""
+            echo "Only signed Mote-built packages are published; Arch official packages stay on Arch mirrors."
+            echo ""
+            echo '```ini'
+            echo "[mote]"
+            echo "SigLevel = Required DatabaseOptional"
+            echo "Server = ${url}/x86_64"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

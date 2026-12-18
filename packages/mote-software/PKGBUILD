@@ -1,0 +1,25 @@
+pkgname=mote-software
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Mote Software lightweight software center"
+arch=('x86_64')
+url="https://github.com/mote-linux/mote-catalog"
+license=('LicenseRef-Mote-1.0')
+depends=('glibc' 'gcc-libs' 'pacman' 'polkit' 'fontconfig' 'libxkbcommon' 'hicolor-icon-theme')
+makedepends=('rust' 'git')
+source=()
+sha256sums=()
+
+build() {
+    cd "$startdir/software"
+    cargo build --release --locked
+}
+
+package() {
+    install -Dm644 "$startdir/MOTE-LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/MOTE-LICENSE.txt"
+    install -Dm755 "$startdir/software/target/release/mote-software" "$pkgdir/usr/bin/mote-software"
+    install -Dm644 "$startdir/software/mote-software.desktop" \
+        "$pkgdir/usr/share/applications/mote-software.desktop"
+    install -Dm644 "$startdir/software/assets/mote.png" \
+        "$pkgdir/usr/share/icons/hicolor/72x72/apps/mote-software.png"
+}

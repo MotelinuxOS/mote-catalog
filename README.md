@@ -1,0 +1,95 @@
+# Mote Catalog · 软件目录、软件中心与静态仓库
+
+单一数据源 `catalog.toml` 服务三个部分：安装器选装、Mote Software 软件中心、以及 Mote 自建包的静态软件仓库 CI。整个体系不新增常驻服务、不依赖自建服务器，也不替代或包装 Arch 官方仓库与 `pacman -Syu`。
+
+```text
+catalog.toml                         目录数据（id / provides / source / packages / pending / recommended）
+src/                                 `mote-catalog` 共享 Rust 库 + `motectl` CLI
+software/                            Mote Software（Rust + CPUI，按需运行）
+packages/mote-software/PKGBUILD      标准 Arch 打包（仅 Mote 自建包）
+MOTE-LICENSE.txt                     Mote 自研内容许可 1.0
+upstream.toml                        需要跟踪上游发布的自建应用
+scripts/                             构包、仓库校验、GitHub Pages 暂存、上游更新检测
+tests/check.sh                       本地/CI 校验入口
+.github/workflows/                    ci.yml · repo.yml · upstream.yml
+```
+
+## 1. 目录数据与安装器接入
+
+`catalog.toml` 条目字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `id` | 稳定唯一标识，计划中引用它 |
+| `provides` | 分类/能力（如 `backup`、`terminal`、`file-manager`） |
+| `source` | `core` / `extra` / `mote`；决定 `pacman` 目标前缀 |
+| `packages` | 对应仓库包名；`mote` 条目由 Mote 静态仓库提供 |
+| `pending` | 待验证条目，安装器与软件中心都禁止安装 |
+| `recommended` | 安装器默认勾选的推荐项（当前 foot、thunar） |
+| `previews` | 详情页使用的预览图名称（最多 8 个，映射内置示意 PNG） |
+
+`mote-catalog` 库提供 `search`、`recommended_ids`、`plan`、`plan_many`、`validate_selection`。`pending = true` 的条目（当前 `vykar`）在任何入口都强制拒绝。
+
+**Mote-destop 安装器**（`components/mote-installer`）通过路径依赖 `../../../mote-catalog` 使用同一数据源：
+
+- 步骤 2 改为“软件选择”：搜索、分类过滤、复选框自由选择、恢复推荐、待验证禁用；选择写入不可变 `InstallPlan.software`（方案版本 2），只保存 Catalog ID，不保存任意包名/命令。
+- `InstallPlan::validate` 重新调用 `Catalog::bundled().validate_selection`：拒绝未知 ID、重复、`pending` 与超过 64 项；执行器再次从内置 Catalog 解析为 `source/package` 目标。
+- 执行器 `package_list` 将解析结果并入 `pacstrap` 目标（与基础 Mote 桌面包去重）；`pacman -Sp` 预检与 `pacstrap` 均由原生 `pacman` 解析官方仓库/Mote 本地仓库。目标系统保持官方 `core`/`extra`，不写回临时仓库。
+- Mote-destop 的 `scripts/build-packages.sh` 会同时构包 `mote-catalog/packages/mote-software`，`mote-desktop` 依赖 `mote-software`，因此 Live 与已安装系统默认带上软件中心；Mote-destop CI 以 `${{ github.repository_owner }}/mote-catalog` 检出并链接为同级目录。
+
+`motectl` 预览命令：
+
+```sh
+cargo run --locked -- search 备份
+cargo run --locked -- plan foot kitty
+```
+
+## 2. Mote Software · 软件中心
+
+见 [software/README.md](software/README.md)。要点：
+
+- Rust + CPUI 0.4.0（与 Mote 其他 CPUI 组件同一提交）；按需启动、无常驻服务、无轮询。
+- 打开/刷新/操作后读取一次 `pacman -Qq` 获取已安装包；搜索与分类仅过滤内存中的内置 Catalog。
+- 安装执行 `pkexec --disable-internal-agent /usr/bin/pacman -S --noconfirm --needed <repo/pkg...>`；卸载执行 `pacman -R --noconfirm <packages...>`（被依赖时由 pacman 拒绝，不删共享依赖）；不传密码、不记日志中的凭据。
+- 系统更新不设独立渠道，仍由用户通过 `pacman -Syu` 或原生 Arch 工具完成；不修改 `pacman.conf`。
+- 预览：`cd software && cargo run --locked -- --preview`；非 Linux 强制预览。
+- 主界面为两列卡片布局，点击卡片/“查看详情”进入**独立隔离的详情页**（`software/src/detail.rs`）：自带预览图库、缩略图切换、软件包/来源信息与安装/卸载操作；返回后保留列表搜索与分类状态。预览图来自 `software/assets/previews/` 内置示意素材，标注“界面示意预览”。
+- 视觉遵循 Mote 新设计：直角（radius = 0）、细线边框与矩形网格，不使用圆角卡片或胶囊；主题色对齐当前 `mote-style` 调色板（默认鸢尾紫），软件中心使用 Crystal Store 图标。
+
+## 3. 软件仓库 CI
+
+只构建和发布 **Mote 自建包**；Arch 官方包不从本仓库镜像、重打或替代，用户的 `pacman -Syu` 继续直接走 Arch 官方镜像。
+
+| 工作流 | 触发 | 行为 |
+| --- | --- | --- |
+| `ci.yml` | push main / PR / 手动 | Arch 容器内以非特权 `builder` 运行两套 `cargo test --locked`、脚本语法/配置检查、未签名构包、`verify-repo.sh --unsigned`、`stage-pages.sh`，上传未签名产物 |
+| `repo.yml` | `v*` tag / main 手动 | `release` 受保护环境：从 `MOTE_GPG_PRIVATE_KEY` 导入临时 keyring，构包并 `makepkg --sign`/`repo-add --sign`，校验所有签名，暂存无符号链接的 Pages 目录，由官方 `actions/deploy-pages` 发布到 GitHub Pages；在 job summary 输出 `Server = <page_url>/x86_64` |
+| `upstream.yml` | 每日定时 / 手动 | 读取 `upstream.toml`，通过 GitHub API 查询上游最新 release，比较 `packages/<pkg>/PKGBUILD` 的 `pkgver` 或配置版本；创建/更新/关闭 `[upstream] <id> 上游更新` issue |
+
+工作流事实依据（2026-12-18 查阅官方 README）：`actions/deploy-pages@v4` 输出 `page_url`，部署 job 需 `pages: write` 与 `id-token: write` 并绑定 `github-pages` environment；`actions/upload-pages-artifact@v3` 要求上传目录不含符号链接或硬链接；`actions/upload-artifact@v4` 会丢失可执行位，因此发布阶段用目录内容传输，Pages 只承载只读仓库文件。
+
+**仓库维护者一次性设置**
+
+1. 仓库 Settings → Pages → Source 选择 **GitHub Actions**。
+2. Settings → Environments 创建 `release` 并配置 required reviewers；只在该环境设置 `MOTE_GPG_PRIVATE_KEY` secret（专用无口令签名子密钥；私钥只存受保护环境 secret，不入库/镜像/日志）。若使用带口令密钥，需要在构包前额外配置 gpg-agent，当前工作流未附带该配置。
+3. 公钥通过后续 `mote-keyring` 包分发，并在 pacman `SigLevel = Required DatabaseOptional` 下验证；不要使用 `SigLevel = Never`。
+4. 生成静态仓库 URL 后，由安装/仓库配置阶段决定何时在目标系统加入 `[mote]`（当前安装器仍保持目标 `pacman.conf` 仅官方仓库）。
+
+**上游检测的安全边界**：`upstream.yml` 只创建/更新 issue，不下载上游二进制、不自动写 PKGBUILD、不自动签名。上游发布标签、资产名、许可证与 SHA256 必须人工核对后进入 `packages/<name>/PKGBUILD`；提交并打 tag 后才走 `repo.yml` 的构包、测试、签名与发布。当前 `upstream.toml` 跟踪 `borgbase/vykar`（其 `catalog.toml` 条目仍为 `pending`，直到完成核实、打包、签名与审核）。
+
+## 本地验证
+
+```sh
+cd ~/Mote-team/mote-catalog
+cargo test --locked
+(cd software && cargo test --locked)
+bash tests/check.sh
+python3 scripts/check-upstreams.py --check-config
+python3 scripts/check-upstreams.py --dry-run   # 需要访问 GitHub API，不创建 issue
+```
+
+**已在本机验证**：Rust 库 4 测试、软件中心 4 测试（1 个手动快照忽略）、`tests/check.sh`、上游 `--check-config` 与 `--dry-run`（读到 vykar 最新 `v0.31.0`）、构包目录布局的离线 `cargo check --locked`。**未验证**：GitHub Actions 未在真实仓库运行；`makepkg`/`repo-add`/GPG 签名与 Pages 发布需在 Arch 测试机或 GitHub 上执行后再视为通过。Mote-destop 安装器已通过含 Catalog 依赖的 29+5 测试与静态检查。
+
+## 授权范围
+
+本仓库新开发并由项目方持有相应权利的 Mote 原创部分采用 [Mote 自研内容许可 1.0](MOTE-LICENSE.txt)。企业内部部署免费；商业预装、销售、付费分发须另行授权。第三方依赖（如 CPUI、Rust crate）与既有组件保留各自许可与声明；发布前须按文件核对授权与依赖兼容性。

@@ -1,0 +1,10 @@
+# Upstream release tracking for Mote-built catalog packages.
+# Detection only opens/updates an issue: a new upstream version must still have its
+# tag, archive name and SHA256 reviewed before a PKGBUILD is added or updated.
+# `version` is optional; when empty the current version is read from
+# packages/<package>/PKGBUILD once reviewed.
+[[upstream]]
+id = "vykar"
+repo = "borgbase/vykar"
+tag_prefix = "v"
+package = "vykar-bin"

@@ -1,0 +1,5 @@
+/target
+/software/target
+/dist/
+__pycache__/
+*.pyc

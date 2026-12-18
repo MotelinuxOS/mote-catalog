@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Prepare disposable Arch environment
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rust python libarchive shellcheck
+          useradd -m builder
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate, test and build unsigned repository as builder
+        shell: bash
+        run: |
+          set -eu
+          install -d -o builder -g builder /home/builder/project
+          tar --exclude=.git --exclude=target --exclude=software/target -cf - . \
+            | runuser -u builder -- tar -xf - -C /home/builder/project
+          runuser -u builder -- env HOME=/home/builder USER=builder LOGNAME=builder bash -c '
+            cd /home/builder/project
+            set -eu
+            cargo test --locked
+            (cd software && cargo test --locked)
+            bash -n scripts/*.sh packages/*/PKGBUILD tests/check.sh
+            python3 -m py_compile scripts/check-upstreams.py
+            python3 scripts/check-upstreams.py --check-config
+            scripts/build-packages.sh
+            scripts/verify-repo.sh dist/repo/x86_64 --unsigned
+            scripts/stage-pages.sh dist/repo/x86_64 dist/pages
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mote-repo-unsigned
+          path: |
+            dist/repo/x86_64/
+            dist/pages/

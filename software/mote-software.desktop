@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Mote Software
+Name[zh_CN]=Mote 软件中心
+Comment=Lightweight software center for Mote Linux
+Comment[zh_CN]=按需运行的轻量软件中心，使用 Arch 原生 pacman
+Exec=/usr/bin/mote-software
+Icon=mote-software
+Terminal=false
+Categories=System;PackageManager;
