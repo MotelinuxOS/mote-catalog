@@ -132,6 +132,81 @@ fn preview_and_pending_gate() {
 }
 
 #[test]
+fn local_manifest_commands_are_read_only_and_validated() {
+    let root = env::temp_dir().join(format!(
+        "mote-catalog-local-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let config = root.join("config");
+    fs::create_dir_all(config.join("mote")).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("HOME", &root)
+            .output()
+            .unwrap()
+    };
+
+    let empty = run(&["local", "list", "--json"]);
+    assert!(empty.status.success());
+    let text = String::from_utf8(empty.stdout).unwrap();
+    assert!(text.contains("\"packages\":[]"));
+    assert!(text.contains("local-packages.toml"));
+    assert!(run(&["local", "validate"]).status.success());
+    assert!(run(&["local", "show", "missing"]).status.code() == Some(1));
+
+    fs::write(
+        config.join("mote/local-packages.toml"),
+        r#"version = 1
+[[packages]]
+id = "hello"
+name = "Hello"
+source = "aur"
+upstream = "owner/hello"
+pkgbase = "hello"
+status = "installed"
+installed_version = "1.0-1"
+
+[[packages]]
+id = "gh-tool"
+name = "GitHub Tool"
+source = "github"
+upstream = "owner/gh-tool"
+"#,
+    )
+    .unwrap();
+    let list = run(&["local", "list", "--json"]);
+    assert!(list.status.success());
+    let text = String::from_utf8(list.stdout).unwrap();
+    assert!(text.contains("\"id\":\"hello\""));
+    assert!(text.contains("\"status\":\"installed\""));
+    assert!(text.contains("\"id\":\"gh-tool\""));
+    let show = run(&["local", "show", "hello", "--json"]);
+    assert!(show.status.success());
+    assert!(String::from_utf8(show.stdout)
+        .unwrap()
+        .contains("\"pkgbase\":\"hello\""));
+    assert!(run(&["local", "validate"]).status.success());
+
+    fs::write(
+        config.join("mote/local-packages.toml"),
+        "version = 1\n[[packages]]\nid = \"bad\"\nname = \"Bad\"\nsource = \"official\"\n",
+    )
+    .unwrap();
+    let invalid = run(&["local", "validate"]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("source"));
+    assert!(!run(&["local", "list"]).status.success());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn missing_pacman_reports_metadata_error_without_failing_info() {
     let fake = FakePacman::new("missing");
     let output = Command::new(env!("CARGO_BIN_EXE_motectl"))

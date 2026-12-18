@@ -49,6 +49,19 @@ cargo run --locked -- info foot --json     # 所有只读命令支持 --json
 
 元数据与事务预览都只做只读 `pacman -Si` / `pacman -S --print` / `pacman -R --print`，不刷新索引、不改仓库配置、不提权；`pacman` 不可用或查询失败时 `info` 仍返回目录字段并附 `metadata_error`。测试可通过 `MOTE_PACMAN_BIN` 指向假 pacman（`tests/cli.rs`）。
 
+### 可选本地构建清单（与 catalog 解耦）
+
+`$XDG_CONFIG_HOME/mote/local-packages.toml`（默认 `~/.config/mote/local-packages.toml`）只作为未来 GitHub/AUR/本地 PKGBUILD 可选来源的用户级元数据，不参与 `catalog.toml` 白名单、安装器或默认软件目录；删除清单或本模块不影响系统。第一阶段只读：
+
+```sh
+motectl local list [--json]
+motectl local show <id> [--json]
+motectl local validate       # 缺失清单 = OK；非法字段/重复 id 返回非零
+motectl local path
+```
+
+清单 `version = 1`，条目字段：`id`、`name`、`description`、`source`（`aur`/`github`/`local`）、`upstream`（`owner/repo`）、`pkgbase`、`pkgbuild_sha256`、`artifact_sha256`、`installed_version`、`status`（`review`/`built`/`installed`/`update`/`rebuild`）、`checked_at`；未知字段拒绝。边界与后续构建门禁见 [ADR 0007](../Mote-destop/docs/decisions/0007-local-build-sources.md)（仓库同级时）。
+
 ## 2. Mote Software · 软件中心
 
 见 [software/README.md](software/README.md)。要点：

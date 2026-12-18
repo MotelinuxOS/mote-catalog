@@ -1,5 +1,7 @@
 use mote_catalog::{
-    format_size, package_infos, preview_install, App, Catalog, PackageInfo, TransactionPreview,
+    format_size,
+    local::{self, LocalPackage},
+    package_infos, preview_install, App, Catalog, PackageInfo, TransactionPreview,
 };
 
 fn json_escape(text: &str) -> String {
@@ -99,6 +101,65 @@ fn print_app_line(app: &App) {
         app.source,
         if app.pending { "（待验证）" } else { "" }
     );
+}
+
+fn local_package_json(pkg: &LocalPackage) -> String {
+    format!(
+        "{{\"id\":{},\"name\":{},\"description\":{},\"source\":{},\"upstream\":{},\"pkgbase\":{},\"pkgbuild_sha256\":{},\"artifact_sha256\":{},\"installed_version\":{},\"status\":{},\"checked_at\":{}}}",
+        json_escape(&pkg.id),
+        json_escape(&pkg.name),
+        json_escape(&pkg.description),
+        json_escape(&pkg.source),
+        json_escape(&pkg.upstream),
+        json_escape(&pkg.pkgbase),
+        json_escape(&pkg.pkgbuild_sha256),
+        json_escape(&pkg.artifact_sha256),
+        json_escape(&pkg.installed_version),
+        json_escape(&pkg.status),
+        json_escape(&pkg.checked_at)
+    )
+}
+
+fn print_local_package_line(pkg: &LocalPackage) {
+    let origin = if !pkg.upstream.is_empty() {
+        &pkg.upstream
+    } else if !pkg.pkgbase.is_empty() {
+        &pkg.pkgbase
+    } else {
+        "-"
+    };
+    println!(
+        "{}\t{}\t{}\t{}\t{}",
+        pkg.id, pkg.name, pkg.source, pkg.status, origin
+    );
+}
+
+fn print_local_package_plain(pkg: &LocalPackage) {
+    println!("id: {}", pkg.id);
+    println!("name: {}", pkg.name);
+    if !pkg.description.is_empty() {
+        println!("description: {}", pkg.description);
+    }
+    println!("source: {}", pkg.source);
+    if !pkg.upstream.is_empty() {
+        println!("upstream: {}", pkg.upstream);
+    }
+    if !pkg.pkgbase.is_empty() {
+        println!("pkgbase: {}", pkg.pkgbase);
+    }
+    println!("status: {}", pkg.status);
+    if !pkg.installed_version.is_empty() {
+        println!("installed_version: {}", pkg.installed_version);
+    }
+    if !pkg.pkgbuild_sha256.is_empty() {
+        println!("pkgbuild_sha256: {}", pkg.pkgbuild_sha256);
+    }
+    if !pkg.artifact_sha256.is_empty() {
+        println!("artifact_sha256: {}", pkg.artifact_sha256);
+    }
+    if !pkg.checked_at.is_empty() {
+        println!("checked_at: {}", pkg.checked_at);
+    }
 }
 
 fn print_info_plain(app: &App, infos: &Result<Vec<PackageInfo>, String>) {
@@ -267,8 +328,56 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        ["local", "list"] => {
+            let manifest = local::load()?;
+            let path = local::manifest_path()?;
+            if json {
+                let items = manifest
+                    .packages
+                    .iter()
+                    .map(local_package_json)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!(
+                    "{{\"path\":{},\"version\":{},\"packages\":[{}]}}",
+                    json_escape(&path.display().to_string()),
+                    manifest.version,
+                    items
+                );
+            } else if manifest.packages.is_empty() {
+                println!("没有本地构建条目：{}", path.display());
+            } else {
+                for pkg in &manifest.packages {
+                    print_local_package_line(pkg);
+                }
+            }
+            Ok(())
+        }
+        ["local", "show", id] => {
+            let manifest = local::load()?;
+            let pkg = manifest
+                .find(id)
+                .ok_or_else(|| format!("未知本地条目：{id}"))?;
+            if json {
+                println!("{}", local_package_json(pkg));
+            } else {
+                print_local_package_plain(pkg);
+            }
+            Ok(())
+        }
+        ["local", "validate"] => {
+            let manifest = local::load()?;
+            if !json {
+                println!("OK（{} 个本地条目）", manifest.packages.len());
+            }
+            Ok(())
+        }
+        ["local", "path"] => {
+            println!("{}", local::manifest_path()?.display());
+            Ok(())
+        }
         _ => Err(
-            "用法：motectl providers list | search <关键词> | info <应用 ID> | plan <应用 ID>... | preview <应用 ID>... [--json]"
+            "用法：motectl providers list | search <关键词> | info <应用 ID> | plan <应用 ID>... | preview <应用 ID>... | local list|show <ID>|validate|path [--json]"
                 .into(),
         ),
     }

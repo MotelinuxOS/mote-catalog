@@ -5,6 +5,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub mod local;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
