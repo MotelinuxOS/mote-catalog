@@ -119,4 +119,4 @@ python3 scripts/check-upstreams.py --dry-run   # 需要访问 GitHub API，不�
 
 ## 授权范围
 
-本仓库新开发并由项目方持有相应权利的 Mote 原创部分采用 [Mote 自研内容许可 1.0](MOTE-LICENSE.txt)。企业内部部署免费；商业预装、销售、付费分发须另行授权。第三方依赖（如 CPUI、Rust crate）与既有组件保留各自许可与声明；发布前须按文件核对授权与依赖兼容性。
+本仓库新开发并由项目方持有相应权利的 Mote 原创部分采用 [Mote 自研内容许可 1.0](MOTE-LICENSE.txt)：**源码可见（source available），不是 OSI 认证的开源许可**；企业内部部署免费，商业预装、销售、付费分发须另行授权。第三方依赖与既有组件保留各自许可与声明：CPUI 为 Apache-2.0，Rust crates 以 Cargo.lock/元数据为准，Arch 官方包与 AUR/GitHub 来源不由本仓库重新授权。不得把 Mote 许可的附加限制施加到 GPL/Apache/MIT 等第三方代码上；发布前须按文件核对授权、NOTICE 与源码义务。边界与发布清单见 [LICENSE-SCOPE.md](LICENSE-SCOPE.md)。
