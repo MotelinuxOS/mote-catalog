@@ -51,7 +51,7 @@ cargo run --locked -- plan foot kitty
 - Rust + CPUI 0.4.0（与 Mote 其他 CPUI 组件同一提交）；按需启动、无常驻服务、无轮询。
 - 打开/刷新/操作后读取一次 `pacman -Qq` 获取已安装包；搜索与分类仅过滤内存中的内置 Catalog。
 - 安装执行 `pkexec --disable-internal-agent /usr/bin/pacman -S --noconfirm --needed <repo/pkg...>`；卸载执行 `pacman -R --noconfirm <packages...>`（被依赖时由 pacman 拒绝，不删共享依赖）；不传密码、不记日志中的凭据。
-- 系统更新不设独立渠道，仍由用户通过 `pacman -Syu` 或原生 Arch 工具完成；不修改 `pacman.conf`。
+- 系统更新不设独立渠道，仍由用户通过 `pacman -Syu` 或原生 Arch 工具完成；不修改 `pacman.conf`，不执行 `-Sy` 局部刷新，不调用 AUR helper。由 pacman 管理的包不得用 WML Update 等自更新库覆盖文件，更新所有权边界见发行版 ADR 0004。
 - 预览：`cd software && cargo run --locked -- --preview`；非 Linux 强制预览。
 - 主界面为两列卡片布局，点击卡片/“查看详情”进入**独立隔离的详情页**（`software/src/detail.rs`）：自带预览图库、缩略图切换、软件包/来源信息与安装/卸载操作；返回后保留列表搜索与分类状态。预览图来自 `software/assets/previews/` 内置示意素材，标注“界面示意预览”。
 - 视觉遵循 Mote 新设计：直角（radius = 0）、细线边框与矩形网格，不使用圆角卡片或胶囊；主题色对齐当前 `mote-style` 调色板（默认鸢尾紫），软件中心使用 Crystal Store 图标。

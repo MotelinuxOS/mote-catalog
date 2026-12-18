@@ -18,6 +18,13 @@ python3 -m py_compile scripts/check-upstreams.py
 python3 scripts/check-upstreams.py --check-config
 
 # Catalog invariants beyond the Rust parser.
+grep -q '"/usr/bin/pacman"' software/src/main.rs || fail "software store must call native pacman"
+if grep -R -- '"-Sy' software/src >/dev/null 2>&1; then
+    fail "software store must not refresh metadata with -Sy"
+fi
+if grep -REn '(^|[^[:alnum:]_])(yay|paru|pamac)([^[:alnum:]_]|$)' software/src >/dev/null 2>&1; then
+    fail "software store must not invoke AUR helpers"
+fi
 python3 - <<'PY'
 import pathlib, tomllib
 root = pathlib.Path(".")
