@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
 mod detail;
+mod leftover;
 use detail::{DetailAction, DetailState};
 
 const WIDTH: u32 = 960;
@@ -599,14 +600,41 @@ impl App for Software {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut preview = cfg!(not(target_os = "linux"));
-    for arg in std::env::args().skip(1) {
+    let mut leftover_scan: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--preview" => preview = true,
+            "--leftover-scan" => {
+                let package = args
+                    .next()
+                    .ok_or("--leftover-scan 需要一个包名")?;
+                leftover_scan = Some(package);
+            }
             "--help" | "-h" => {
-                println!("mote-software [--preview]");
+                println!("mote-software [--preview] [--leftover-scan <package>]");
                 return Ok(());
             }
             other => return Err(format!("不支持的参数：{other}").into()),
+        }
+    }
+    if let Some(package) = leftover_scan {
+        match leftover::scan_installed(&package) {
+            Ok(candidates) => {
+                for candidate in candidates {
+                    println!(
+                        "{}\t{}\t{}",
+                        candidate.confidence.as_str(),
+                        candidate.reason,
+                        candidate.path.display()
+                    );
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                eprintln!("mote-software: {error}");
+                std::process::exit(1);
+            }
         }
     }
     cpui::run(
