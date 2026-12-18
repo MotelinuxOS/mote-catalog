@@ -206,6 +206,186 @@ upstream = "owner/gh-tool"
     let _ = fs::remove_dir_all(&root);
 }
 
+fn temp_root(name: &str) -> PathBuf {
+    let root = env::temp_dir().join(format!(
+        "mote-catalog-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn write_pkgbuild(dir: &PathBuf) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("PKGBUILD"),
+        "pkgbase=demo\npkgver=1.0\npkgrel=1\n\
+depends=('foo>=1' 'bar')\n\
+makedepends=(git)\n\
+license=(MIT)\n\
+source=(\"https://example.invalid/$pkgbase-$pkgver.tar.gz\")\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn review_record_and_remove_manage_manifest() {
+    let root = temp_root("local-record");
+    let config = root.join("config");
+    let pkgdir = root.join("pkg");
+    fs::create_dir_all(&config).unwrap();
+    write_pkgbuild(&pkgdir);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("HOME", &root)
+            .output()
+            .unwrap()
+    };
+
+    let review = run(&["local", "review", pkgdir.to_str().unwrap(), "--json"]);
+    assert!(review.status.success());
+    let text = String::from_utf8(review.stdout).unwrap();
+    assert!(text.contains("\"pkgbase\":\"demo\""));
+    assert!(text.contains("\"depends\":[\"foo>=1\",\"bar\"]"));
+    assert!(text.contains("\"sha256\":\""));
+
+    let record = run(&[
+        "local",
+        "record",
+        pkgdir.to_str().unwrap(),
+        "--id",
+        "demo",
+        "--source",
+        "local",
+        "--json",
+    ]);
+    assert!(
+        record.status.success(),
+        "{}",
+        String::from_utf8_lossy(&record.stderr)
+    );
+    let text = String::from_utf8(record.stdout).unwrap();
+    assert!(text.contains("\"id\":\"demo\""));
+    assert!(text.contains("\"status\":\"review\""));
+    let manifest = config.join("mote/local-packages.toml");
+    assert!(manifest.exists());
+    let mode = fs::metadata(&manifest).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let update = run(&[
+        "local",
+        "record",
+        pkgdir.to_str().unwrap(),
+        "--id",
+        "demo",
+        "--status",
+        "built",
+        "--installed-version",
+        "1.0-1",
+    ]);
+    assert!(update.status.success());
+    assert!(config.join("mote/local-packages.toml.bak").exists());
+    let list = run(&["local", "list", "--json"]);
+    let text = String::from_utf8(list.stdout).unwrap();
+    assert!(text.contains("\"status\":\"built\""));
+    assert!(text.contains("\"installed_version\":\"1.0-1\""));
+    assert!(run(&["local", "validate"]).status.success());
+
+    let remove = run(&["local", "remove", "demo", "--json"]);
+    assert!(remove.status.success());
+    assert!(String::from_utf8(remove.stdout)
+        .unwrap()
+        .contains("\"pkgbase\":\"demo\""));
+    let list = run(&["local", "list", "--json"]);
+    assert!(String::from_utf8(list.stdout)
+        .unwrap()
+        .contains("\"packages\":[]"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn build_requires_reviewed_and_uses_isolated_workdir() {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    if unsafe { geteuid() } == 0 {
+        return;
+    }
+    let root = temp_root("local-build");
+    let config = root.join("config");
+    let cache = root.join("cache");
+    let pkgdir = root.join("pkg");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    write_pkgbuild(&pkgdir);
+    let fake_makepkg = root.join("makepkg");
+    fs::write(
+        &fake_makepkg,
+        "#!/bin/sh\nset -eu\nmkdir -p \"$PKGDEST\"\nprintf 'artifact-bytes' > \"$PKGDEST/demo-1.0-1-x86_64.pkg.tar.zst\"\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_makepkg).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_makepkg, perms).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &root)
+            .env("MOTE_MAKEPKG_BIN", &fake_makepkg)
+            .output()
+            .unwrap()
+    };
+
+    let refused = run(&["local", "build", pkgdir.to_str().unwrap(), "--id", "demo"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("reviewed"));
+
+    let dry = run(&[
+        "local",
+        "build",
+        pkgdir.to_str().unwrap(),
+        "--id",
+        "demo",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(dry.status.success());
+    let text = String::from_utf8(dry.stdout).unwrap();
+    assert!(text.contains("\"dry_run\":true"));
+    assert!(text.contains("\"artifacts\":[]"));
+    assert!(text.contains("mote/build/demo-"));
+
+    let build = run(&[
+        "local",
+        "build",
+        pkgdir.to_str().unwrap(),
+        "--id",
+        "demo",
+        "--reviewed",
+        "--json",
+    ]);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let text = String::from_utf8(build.stdout).unwrap();
+    assert!(text.contains("\"dry_run\":false"));
+    assert!(text.contains("demo-1.0-1-x86_64.pkg.tar.zst"));
+    assert!(text.contains("\"size\":14"));
+    assert!(!config.join("mote/local-packages.toml").exists());
+    assert!(cache.join("mote/build").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn missing_pacman_reports_metadata_error_without_failing_info() {
     let fake = FakePacman::new("missing");

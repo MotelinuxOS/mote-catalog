@@ -2,16 +2,31 @@
 //!
 //! This is deliberately separate from `catalog.toml`: trusted catalog sources
 //! remain `core` / `extra` / `mote`. Local build entries are user-level
-//! metadata for future reviewed PKGBUILD / GitHub release / AUR flows and are
-//! never installed by the catalog or installer.
+//! metadata for reviewed PKGBUILD / GitHub release / AUR flows and are never
+//! installed by the catalog or installer.
 
-use serde::Deserialize;
-use std::{collections::HashSet, env, fs, path::PathBuf};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    io::{self, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{self, Command, Stdio},
+};
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
+fn is_root() -> bool {
+    unsafe { geteuid() == 0 }
+}
 
 pub const SOURCES: [&str; 3] = ["aur", "github", "local"];
 pub const STATUSES: [&str; 5] = ["review", "built", "installed", "update", "rebuild"];
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LocalPackage {
     pub id: String,
@@ -39,7 +54,7 @@ fn default_status() -> String {
     "review".into()
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LocalManifest {
     pub version: u32,
@@ -139,27 +154,56 @@ pub fn validate_package(pkg: &LocalPackage) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_manifest(manifest: &LocalManifest) -> Result<(), String> {
+    if manifest.version != 1 {
+        return Err(format!(
+            "不支持的本地清单版本：{}（当前只支持 1）",
+            manifest.version
+        ));
+    }
+    let mut ids = HashSet::new();
+    for pkg in &manifest.packages {
+        validate_package(pkg)?;
+        if !ids.insert(pkg.id.as_str()) {
+            return Err(format!("本地清单包含重复 id：{}", pkg.id));
+        }
+    }
+    Ok(())
+}
+
 impl LocalManifest {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let manifest: Self = toml::from_str(raw).map_err(|e| e.to_string())?;
-        if manifest.version != 1 {
-            return Err(format!(
-                "不支持的本地清单版本：{}（当前只支持 1）",
-                manifest.version
-            ));
-        }
-        let mut ids = HashSet::new();
-        for pkg in &manifest.packages {
-            validate_package(pkg)?;
-            if !ids.insert(pkg.id.as_str()) {
-                return Err(format!("本地清单包含重复 id：{}", pkg.id));
-            }
-        }
+        validate_manifest(&manifest)?;
         Ok(manifest)
     }
 
     pub fn find(&self, id: &str) -> Option<&LocalPackage> {
         self.packages.iter().find(|pkg| pkg.id == id)
+    }
+
+    pub fn upsert(&mut self, package: LocalPackage) {
+        if let Some(existing) = self.packages.iter_mut().find(|p| p.id == package.id) {
+            *existing = package;
+        } else {
+            self.packages.push(package);
+        }
+    }
+
+    pub fn remove(&mut self, id: &str) -> Option<LocalPackage> {
+        let index = self.packages.iter().position(|p| p.id == id)?;
+        Some(self.packages.remove(index))
+    }
+
+    pub fn to_text(&self) -> Result<String, String> {
+        validate_manifest(self)?;
+        toml::to_string_pretty(self).map_err(|e| e.to_string())
+    }
+
+    pub fn save(&self) -> Result<PathBuf, String> {
+        let path = manifest_path()?;
+        write_atomic(&path, &self.to_text()?)?;
+        Ok(path)
     }
 }
 
@@ -184,6 +228,526 @@ pub fn load() -> Result<LocalManifest, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LocalManifest::default()),
         Err(e) => Err(format!("无法读取 {}：{e}", path.display())),
     }
+}
+
+pub fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("无效路径：{}", path.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("无法创建 {}：{e}", parent.display()))?;
+    if let Ok(previous) = fs::read_to_string(path) {
+        if previous == content {
+            return Ok(());
+        }
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(".bak");
+        fs::write(PathBuf::from(&backup), previous).map_err(|e| format!("无法写入备份：{e}"))?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("无效路径：{}", path.display()))?;
+    let temp = parent.join(format!(".{name}.tmp.{}", process::id()));
+    let _ = fs::remove_file(&temp);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(|e| format!("无法打开临时文件：{e}"))?;
+    let result = (|| -> io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        fs::rename(&temp, path)
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("无法写入 {}：{e}", path.display()));
+    }
+    Ok(())
+}
+
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    h.iter().map(|v| format!("{v:08x}")).collect()
+}
+
+fn strip_comment(line: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            out.push(ch);
+            escaped = true;
+            continue;
+        }
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                out.push(ch);
+            }
+            Some(_) => out.push(ch),
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                out.push(ch);
+            }
+            None if ch == '#' => break,
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
+fn paren_balance(text: &str) -> i32 {
+    let mut balance = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            escaped = true;
+            continue;
+        }
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '(' => balance += 1,
+            None if ch == ')' => balance -= 1,
+            None => {}
+        }
+    }
+    balance
+}
+
+fn shell_words(value: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut has_word = false;
+    for ch in value.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            has_word = true;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            escaped = true;
+            continue;
+        }
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                has_word = true;
+            }
+            Some(_) => {
+                current.push(ch);
+                has_word = true;
+            }
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                has_word = true;
+            }
+            None if ch.is_whitespace() => {
+                if has_word {
+                    words.push(std::mem::take(&mut current));
+                    has_word = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                has_word = true;
+            }
+        }
+    }
+    if has_word {
+        words.push(current);
+    }
+    words
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PkgbuildInfo {
+    pub file: String,
+    pub sha256: String,
+    pub pkgbase: String,
+    pub pkgver: String,
+    pub pkgrel: String,
+    pub depends: Vec<String>,
+    pub makedepends: Vec<String>,
+    pub licenses: Vec<String>,
+    pub sources: Vec<String>,
+}
+
+pub fn resolve_pkgbuild(path: &Path) -> Result<PathBuf, String> {
+    let candidate = if path.is_dir() {
+        path.join("PKGBUILD")
+    } else {
+        path.to_path_buf()
+    };
+    let meta = fs::symlink_metadata(&candidate)
+        .map_err(|e| format!("无法读取 PKGBUILD {}：{e}", candidate.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("PKGBUILD 不能是符号链接：{}", candidate.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!("不是普通文件：{}", candidate.display()));
+    }
+    Ok(candidate)
+}
+
+pub fn review_pkgbuild(path: &Path) -> Result<PkgbuildInfo, String> {
+    let file = resolve_pkgbuild(path)?;
+    let bytes = fs::read(&file).map_err(|e| format!("无法读取 {}：{e}", file.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut values: HashMap<String, Vec<String>> = HashMap::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let cleaned = strip_comment(lines[index]);
+        let trimmed = cleaned.trim();
+        index += 1;
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((name_part, value_part)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let name = name_part.trim();
+        if !matches!(
+            name,
+            "pkgbase"
+                | "pkgname"
+                | "pkgver"
+                | "pkgrel"
+                | "depends"
+                | "makedepends"
+                | "license"
+                | "source"
+        ) {
+            continue;
+        }
+        let mut value = value_part.trim().to_string();
+        let mut balance = paren_balance(&value);
+        while balance > 0 && index < lines.len() {
+            let next = strip_comment(lines[index]);
+            value.push(' ');
+            value.push_str(next.trim());
+            balance += paren_balance(&next);
+            index += 1;
+        }
+        let value = value.trim();
+        let words = if value.starts_with('(') && value.ends_with(')') {
+            shell_words(&value[1..value.len() - 1])
+        } else {
+            shell_words(value)
+        };
+        if !words.is_empty() {
+            values.insert(name.to_string(), words);
+        }
+    }
+    let first = |key: &str| {
+        values
+            .get(key)
+            .and_then(|v| v.first())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let pkgbase = {
+        let base = first("pkgbase");
+        if base.is_empty() {
+            first("pkgname")
+        } else {
+            base
+        }
+    };
+    if pkgbase.is_empty() {
+        return Err("PKGBUILD 缺少 pkgbase/pkgname".into());
+    }
+    Ok(PkgbuildInfo {
+        file: file.display().to_string(),
+        sha256: sha256_hex(&bytes),
+        pkgbase,
+        pkgver: first("pkgver"),
+        pkgrel: first("pkgrel"),
+        depends: values.remove("depends").unwrap_or_default(),
+        makedepends: values.remove("makedepends").unwrap_or_default(),
+        licenses: values.remove("license").unwrap_or_default(),
+        sources: values.remove("source").unwrap_or_default(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildArtifact {
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildResult {
+    pub id: String,
+    pub work_dir: String,
+    pub command: Vec<String>,
+    pub dry_run: bool,
+    pub artifacts: Vec<BuildArtifact>,
+}
+
+fn cache_home() -> Result<PathBuf, String> {
+    env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".cache"))
+        })
+        .ok_or_else(|| "XDG_CACHE_HOME/HOME is not set to an absolute path".into())
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("无法创建 {}：{e}", dst.display()))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("无法读取 {}：{e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        let meta = fs::symlink_metadata(&from).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("不支持符号链接：{}", from.display()));
+        }
+        if meta.is_dir() {
+            copy_tree(&from, &to)?;
+        } else if meta.is_file() {
+            fs::copy(&from, &to).map_err(|e| format!("无法复制 {}：{e}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn sh_quote(value: &str) -> String {
+    if value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/._-+:=@%,".contains(&b))
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn ensure_executable(path: &Path) -> Result<PathBuf, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("无法访问 {}：{e}", path.display()))?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(format!("不可执行：{}", path.display()));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    env::split_paths(&env::var_os("PATH")?).find_map(|dir| {
+        let candidate = dir.join(name);
+        candidate
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .map(|_| candidate)
+    })
+}
+
+/// Build a reviewed local PKGBUILD with makepkg in a fresh work directory.
+/// Never runs as root, never installs anything and never touches pacman.
+pub fn build_pkgbuild(
+    path: &Path,
+    id: &str,
+    reviewed: bool,
+    dry_run: bool,
+) -> Result<BuildResult, String> {
+    if !valid_name(id) {
+        return Err(format!("本地条目 id 无效：{id:?}"));
+    }
+    let info = review_pkgbuild(path)?;
+    let file = resolve_pkgbuild(path)?;
+    let dir = file
+        .parent()
+        .ok_or_else(|| format!("无效 PKGBUILD 路径：{}", file.display()))?;
+    let makepkg = env::var_os("MOTE_MAKEPKG_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("makepkg"));
+    let makepkg_path = if makepkg.is_absolute() {
+        ensure_executable(&makepkg)?
+    } else {
+        find_in_path(&makepkg.to_string_lossy())
+            .ok_or_else(|| "未找到 makepkg（请先安装 base-devel 或检查 PATH）".to_string())?
+    };
+    if !dry_run && !reviewed {
+        return Err("本地构建前必须先审阅 PKGBUILD，并显式传入 --reviewed".into());
+    }
+    if !dry_run && is_root() {
+        return Err("禁止以 root 身份执行本地构建；请使用普通用户".into());
+    }
+    let cache = cache_home()?;
+    let work_dir = cache
+        .join("mote/build")
+        .join(format!("{id}-{}", &info.sha256[..12]));
+    let src_dir = work_dir.join("src");
+    let pkgdest = work_dir.join("pkgs");
+    let srcdest = work_dir.join("sources");
+    let builddir = work_dir.join("build");
+    let logdest = work_dir.join("logs");
+    let tmpdir = work_dir.join("tmp");
+    let command = vec![
+        sh_quote(&makepkg_path.display().to_string()),
+        "--cleanbuild".into(),
+        "--force".into(),
+        "--noconfirm".into(),
+    ];
+    if !dry_run {
+        if work_dir.exists() {
+            fs::remove_dir_all(&work_dir).map_err(|e| format!("无法清理旧工作目录：{e}"))?;
+        }
+        copy_tree(dir, &src_dir)?;
+        for dir in [&pkgdest, &srcdest, &builddir, &logdest, &tmpdir] {
+            fs::create_dir_all(dir).map_err(|e| format!("无法创建 {}：{e}", dir.display()))?;
+        }
+        let output = Command::new(&makepkg_path)
+            .args(["--cleanbuild", "--force", "--noconfirm"])
+            .current_dir(&src_dir)
+            .env("PKGDEST", &pkgdest)
+            .env("SRCDEST", &srcdest)
+            .env("BUILDDIR", &builddir)
+            .env("SRCPKGDEST", &logdest)
+            .env("LOGDEST", &logdest)
+            .env("TMPDIR", &tmpdir)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("无法启动 makepkg：{e}"))?;
+        if !output.status.success() {
+            let mut text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let mut tail: String = text.trim().chars().rev().take(600).collect();
+            tail = tail.chars().rev().collect();
+            text.clear();
+            return Err(format!("makepkg 构建失败：{tail}"));
+        }
+    }
+    let mut artifacts = Vec::new();
+    if !dry_run && pkgdest.is_dir() {
+        let mut paths = fs::read_dir(&pkgdest)
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".pkg.tar."))
+            })
+            .collect::<Vec<_>>();
+        paths.sort();
+        for path in paths {
+            let bytes =
+                fs::read(&path).map_err(|e| format!("无法读取构建产物 {}：{e}", path.display()))?;
+            artifacts.push(BuildArtifact {
+                path: path.display().to_string(),
+                sha256: sha256_hex(&bytes),
+                size: bytes.len() as u64,
+            });
+        }
+        if artifacts.is_empty() {
+            return Err("makepkg 未产出软件包".into());
+        }
+    }
+    Ok(BuildResult {
+        id: id.to_string(),
+        work_dir: work_dir.display().to_string(),
+        command,
+        dry_run,
+        artifacts,
+    })
 }
 
 #[cfg(test)]
@@ -243,5 +807,83 @@ upstream = "owner/gh-tool"
         assert!(LocalManifest::parse(duplicate).is_err());
         assert!(LocalManifest::parse("version = 2\n").is_err());
         assert!(LocalManifest::parse("version = 1\nunknown = true\n").is_err());
+    }
+
+    #[test]
+    fn sha256_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn reviews_pkgbuild_without_executing_it() {
+        let dir = env::temp_dir().join(format!(
+            "mote-local-review-test-{}-{}",
+            process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pkgbuild = dir.join("PKGBUILD");
+        fs::write(
+            &pkgbuild,
+            r#"# comment
+pkgname=demo-tool
+pkgver=1.2.3
+pkgrel=1
+depends=(
+    'foo>=1.0'
+    "bar" # trailing comment
+)
+makedepends=('git' 'rust')
+license=('MIT')
+source=("https://example.invalid/$pkgname-$pkgver.tar.gz")
+package() {
+    echo "pkgver=9.9" > /tmp/should-not-run
+}
+"#,
+        )
+        .unwrap();
+        let info = review_pkgbuild(&dir).unwrap();
+        assert_eq!(info.pkgbase, "demo-tool");
+        assert_eq!(info.pkgver, "1.2.3");
+        assert_eq!(info.pkgrel, "1");
+        assert_eq!(info.depends, ["foo>=1.0", "bar"]);
+        assert_eq!(info.makedepends, ["git", "rust"]);
+        assert_eq!(info.licenses, ["MIT"]);
+        assert_eq!(info.sha256.len(), 64);
+        assert!(!std::path::Path::new("/tmp/should-not-run").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn to_text_roundtrips_and_mutates() {
+        let mut manifest = LocalManifest::default();
+        manifest.upsert(LocalPackage {
+            id: "demo".into(),
+            name: "Demo".into(),
+            description: String::new(),
+            source: "local".into(),
+            upstream: String::new(),
+            pkgbase: "demo".into(),
+            pkgbuild_sha256: "a".repeat(64),
+            artifact_sha256: String::new(),
+            installed_version: String::new(),
+            status: "review".into(),
+            checked_at: String::new(),
+        });
+        let text = manifest.to_text().unwrap();
+        let parsed = LocalManifest::parse(&text).unwrap();
+        assert_eq!(parsed, manifest);
+        assert!(manifest.remove("demo").is_some());
+        assert!(manifest.packages.is_empty());
     }
 }

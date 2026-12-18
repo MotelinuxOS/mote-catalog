@@ -134,6 +134,270 @@ fn print_local_package_line(pkg: &LocalPackage) {
     );
 }
 
+fn pkgbuild_info_json(info: &local::PkgbuildInfo) -> String {
+    format!(
+        "{{\"file\":{},\"sha256\":{},\"pkgbase\":{},\"pkgver\":{},\"pkgrel\":{},\"depends\":{},\"makedepends\":{},\"licenses\":{},\"sources\":{}}}",
+        json_escape(&info.file),
+        json_escape(&info.sha256),
+        json_escape(&info.pkgbase),
+        json_escape(&info.pkgver),
+        json_escape(&info.pkgrel),
+        json_string_list(&info.depends),
+        json_string_list(&info.makedepends),
+        json_string_list(&info.licenses),
+        json_string_list(&info.sources)
+    )
+}
+
+fn build_result_json(result: &local::BuildResult) -> String {
+    let artifacts = result
+        .artifacts
+        .iter()
+        .map(|artifact| {
+            format!(
+                "{{\"path\":{},\"sha256\":{},\"size\":{},\"size_human\":{}}}",
+                json_escape(&artifact.path),
+                json_escape(&artifact.sha256),
+                artifact.size,
+                json_escape(&format_size(artifact.size))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"id\":{},\"work_dir\":{},\"command\":{},\"dry_run\":{},\"artifacts\":[{}]}}",
+        json_escape(&result.id),
+        json_escape(&result.work_dir),
+        json_string_list(&result.command),
+        result.dry_run,
+        artifacts
+    )
+}
+
+fn print_pkgbuild_info_plain(info: &local::PkgbuildInfo) {
+    println!("file: {}", info.file);
+    println!("sha256: {}", info.sha256);
+    println!("pkgbase: {}", info.pkgbase);
+    println!("pkgver: {}", info.pkgver);
+    println!("pkgrel: {}", info.pkgrel);
+    println!("depends: {}", info.depends.join(" "));
+    println!("makedepends: {}", info.makedepends.join(" "));
+    println!("license: {}", info.licenses.join(" "));
+    println!("source: {}", info.sources.join(" "));
+}
+
+fn require_one<'a>(positionals: &'a [String], name: &str) -> Result<&'a str, String> {
+    match positionals {
+        [only] => Ok(only.as_str()),
+        _ => Err(format!("{name} 需要恰好一个路径参数")),
+    }
+}
+
+fn run_local(args: &[&str], json: bool) -> Result<(), String> {
+    let sub = args[0];
+    let mut positionals: Vec<String> = Vec::new();
+    let mut id: Option<String> = None;
+    let mut source: Option<String> = None;
+    let mut upstream: Option<String> = None;
+    let mut status: Option<String> = None;
+    let mut installed_version: Option<String> = None;
+    let mut artifact_sha256: Option<String> = None;
+    let mut reviewed = false;
+    let mut dry_run = false;
+    let mut index = 1usize;
+    while index < args.len() {
+        match args[index] {
+            "--id"
+            | "--source"
+            | "--upstream"
+            | "--status"
+            | "--installed-version"
+            | "--artifact-sha256" => {
+                let flag = args[index];
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| format!("{flag} 需要一个值"))?
+                    .to_string();
+                match flag {
+                    "--id" => id = Some(value),
+                    "--source" => source = Some(value),
+                    "--upstream" => upstream = Some(value),
+                    "--status" => status = Some(value),
+                    "--installed-version" => installed_version = Some(value),
+                    "--artifact-sha256" => artifact_sha256 = Some(value),
+                    _ => unreachable!(),
+                }
+            }
+            "--reviewed" => reviewed = true,
+            "--dry-run" => dry_run = true,
+            other if other.starts_with("--") => {
+                return Err(format!("未知选项：{other}"));
+            }
+            other => positionals.push(other.to_string()),
+        }
+        index += 1;
+    }
+    match sub {
+        "list" => {
+            let manifest = local::load()?;
+            let path = local::manifest_path()?;
+            if json {
+                let items = manifest
+                    .packages
+                    .iter()
+                    .map(local_package_json)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!(
+                    "{{\"path\":{},\"version\":{},\"packages\":[{}]}}",
+                    json_escape(&path.display().to_string()),
+                    manifest.version,
+                    items
+                );
+            } else if manifest.packages.is_empty() {
+                println!("没有本地构建条目：{}", path.display());
+            } else {
+                for pkg in &manifest.packages {
+                    print_local_package_line(pkg);
+                }
+            }
+            Ok(())
+        }
+        "show" => {
+            let target = match positionals.as_slice() {
+                [one] => one.as_str(),
+                _ => return Err("local show 需要恰好一个条目 ID".into()),
+            };
+            let manifest = local::load()?;
+            let pkg = manifest
+                .find(target)
+                .ok_or_else(|| format!("未知本地条目：{target}"))?;
+            if json {
+                println!("{}", local_package_json(pkg));
+            } else {
+                print_local_package_plain(pkg);
+            }
+            Ok(())
+        }
+        "validate" => {
+            let manifest = local::load()?;
+            if !json {
+                println!("OK（{} 个本地条目）", manifest.packages.len());
+            }
+            Ok(())
+        }
+        "path" => {
+            println!("{}", local::manifest_path()?.display());
+            Ok(())
+        }
+        "review" => {
+            let path = require_one(&positionals, "local review")?;
+            let info = local::review_pkgbuild(std::path::Path::new(path))?;
+            if json {
+                println!("{}", pkgbuild_info_json(&info));
+            } else {
+                print_pkgbuild_info_plain(&info);
+            }
+            Ok(())
+        }
+        "record" => {
+            let path = require_one(&positionals, "local record")?;
+            let id = id.ok_or("local record 需要 --id")?;
+            let info = local::review_pkgbuild(std::path::Path::new(path))?;
+            let mut manifest = local::load()?;
+            let existing = manifest.find(&id).cloned();
+            let package = LocalPackage {
+                id: id.clone(),
+                name: existing
+                    .as_ref()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| info.pkgbase.clone()),
+                description: existing
+                    .as_ref()
+                    .map(|p| p.description.clone())
+                    .unwrap_or_default(),
+                source: source
+                    .or_else(|| existing.as_ref().map(|p| p.source.clone()))
+                    .unwrap_or_else(|| "local".into()),
+                upstream: upstream
+                    .or_else(|| existing.as_ref().map(|p| p.upstream.clone()))
+                    .unwrap_or_default(),
+                pkgbase: info.pkgbase.clone(),
+                pkgbuild_sha256: info.sha256.clone(),
+                artifact_sha256: artifact_sha256
+                    .or_else(|| existing.as_ref().map(|p| p.artifact_sha256.clone()))
+                    .unwrap_or_default(),
+                installed_version: installed_version
+                    .or_else(|| existing.as_ref().map(|p| p.installed_version.clone()))
+                    .unwrap_or_default(),
+                status: status
+                    .or_else(|| existing.as_ref().map(|p| p.status.clone()))
+                    .unwrap_or_else(|| "review".into()),
+                checked_at: existing.map(|p| p.checked_at).unwrap_or_default(),
+            };
+            local::validate_package(&package)?;
+            manifest.upsert(package.clone());
+            let manifest_file = manifest.save()?;
+            if json {
+                println!(
+                    "{{\"path\":{},\"package\":{}}}",
+                    json_escape(&manifest_file.display().to_string()),
+                    local_package_json(&package)
+                );
+            } else {
+                println!("recorded {} -> {}", package.id, manifest_file.display());
+                print_local_package_plain(&package);
+            }
+            Ok(())
+        }
+        "remove" => {
+            let target = match positionals.as_slice() {
+                [one] => one.as_str(),
+                _ => return Err("local remove 需要恰好一个条目 ID".into()),
+            };
+            let mut manifest = local::load()?;
+            let removed = manifest
+                .remove(target)
+                .ok_or_else(|| format!("未知本地条目：{target}"))?;
+            let manifest_file = manifest.save()?;
+            if json {
+                println!(
+                    "{{\"path\":{},\"removed\":{}}}",
+                    json_escape(&manifest_file.display().to_string()),
+                    local_package_json(&removed)
+                );
+            } else {
+                println!("removed {} from {}", removed.id, manifest_file.display());
+            }
+            Ok(())
+        }
+        "build" => {
+            let path = require_one(&positionals, "local build")?;
+            let id = id.ok_or("local build 需要 --id")?;
+            let result = local::build_pkgbuild(std::path::Path::new(path), &id, reviewed, dry_run)?;
+            if json {
+                println!("{}", build_result_json(&result));
+            } else if result.dry_run {
+                println!("dry-run work_dir: {}", result.work_dir);
+                println!("command: {}", result.command.join(" "));
+            } else {
+                println!("work_dir: {}", result.work_dir);
+                for artifact in &result.artifacts {
+                    println!(
+                        "{}\t{}\t{}",
+                        artifact.path,
+                        artifact.sha256,
+                        format_size(artifact.size)
+                    );
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!("未知 local 子命令：{other}")),
+    }
+}
+
 fn print_local_package_plain(pkg: &LocalPackage) {
     println!("id: {}", pkg.id);
     println!("name: {}", pkg.name);
@@ -328,56 +592,9 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        ["local", "list"] => {
-            let manifest = local::load()?;
-            let path = local::manifest_path()?;
-            if json {
-                let items = manifest
-                    .packages
-                    .iter()
-                    .map(local_package_json)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                println!(
-                    "{{\"path\":{},\"version\":{},\"packages\":[{}]}}",
-                    json_escape(&path.display().to_string()),
-                    manifest.version,
-                    items
-                );
-            } else if manifest.packages.is_empty() {
-                println!("没有本地构建条目：{}", path.display());
-            } else {
-                for pkg in &manifest.packages {
-                    print_local_package_line(pkg);
-                }
-            }
-            Ok(())
-        }
-        ["local", "show", id] => {
-            let manifest = local::load()?;
-            let pkg = manifest
-                .find(id)
-                .ok_or_else(|| format!("未知本地条目：{id}"))?;
-            if json {
-                println!("{}", local_package_json(pkg));
-            } else {
-                print_local_package_plain(pkg);
-            }
-            Ok(())
-        }
-        ["local", "validate"] => {
-            let manifest = local::load()?;
-            if !json {
-                println!("OK（{} 个本地条目）", manifest.packages.len());
-            }
-            Ok(())
-        }
-        ["local", "path"] => {
-            println!("{}", local::manifest_path()?.display());
-            Ok(())
-        }
+        ["local", rest @ ..] if !rest.is_empty() => run_local(rest, json),
         _ => Err(
-            "用法：motectl providers list | search <关键词> | info <应用 ID> | plan <应用 ID>... | preview <应用 ID>... | local list|show <ID>|validate|path [--json]"
+            "用法：motectl providers list | search <关键词> | info <应用 ID> | plan <应用 ID>... | preview <应用 ID>... | local list|show <ID>|validate|path|review <PKGBUILD>|record <PKGBUILD>|remove <ID>|build <PKGBUILD> [--json]"
                 .into(),
         ),
     }

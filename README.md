@@ -58,9 +58,13 @@ motectl local list [--json]
 motectl local show <id> [--json]
 motectl local validate       # 缺失清单 = OK；非法字段/重复 id 返回非零
 motectl local path
+motectl local review <PKGBUILD|dir> [--json]   # 只读解析 PKGBUILD + SHA-256，不执行
+motectl local record <PKGBUILD|dir> --id <id> [--source local|aur|github] [--upstream owner/repo] [--status review|built|installed|update|rebuild] [--installed-version VER] [--artifact-sha256 HEX]
+motectl local remove <id> [--json]
+motectl local build <PKGBUILD|dir> --id <id> --reviewed [--dry-run] [--json]
 ```
 
-清单 `version = 1`，条目字段：`id`、`name`、`description`、`source`（`aur`/`github`/`local`）、`upstream`（`owner/repo`）、`pkgbase`、`pkgbuild_sha256`、`artifact_sha256`、`installed_version`、`status`（`review`/`built`/`installed`/`update`/`rebuild`）、`checked_at`；未知字段拒绝。边界与后续构建门禁见 [ADR 0007](../Mote-destop/docs/decisions/0007-local-build-sources.md)（仓库同级时）。
+清单 `version = 1`，条目字段：`id`、`name`、`description`、`source`（`aur`/`github`/`local`）、`upstream`（`owner/repo`）、`pkgbase`、`pkgbuild_sha256`、`artifact_sha256`、`installed_version`、`status`（`review`/`built`/`installed`/`update`/`rebuild`）、`checked_at`；未知字段拒绝。`local record/remove` 显式写清单（原子写、`.bak`、0600）。`local build` 要求普通用户 + `--reviewed`，在 `$XDG_CACHE_HOME/mote/build/<id>-<hash>/` 独立目录调用 `makepkg`，只产出包与哈希，不安装、不调用 pacman、不写清单；**目前只是工作目录隔离，不是完整安全沙箱**，尚未在 GUI 暴露。边界与后续门禁见 [ADR 0007](../Mote-destop/docs/decisions/0007-local-build-sources.md)（仓库同级时）。
 
 ## 2. Mote Software · 软件中心
 
