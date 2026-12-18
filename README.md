@@ -41,8 +41,13 @@ tests/check.sh                       本地/CI 校验入口
 
 ```sh
 cargo run --locked -- search 备份
-cargo run --locked -- plan foot kitty
+cargo run --locked -- info foot            # 目录字段 + pacman -Si 元数据
+cargo run --locked -- plan foot kitty      # 安装目标（离线目录解析）
+cargo run --locked -- preview foot         # 只读事务预览：pacman -S --print(格式)
+cargo run --locked -- info foot --json     # 所有只读命令支持 --json
 ```
+
+元数据与事务预览都只做只读 `pacman -Si` / `pacman -S --print` / `pacman -R --print`，不刷新索引、不改仓库配置、不提权；`pacman` 不可用或查询失败时 `info` 仍返回目录字段并附 `metadata_error`。测试可通过 `MOTE_PACMAN_BIN` 指向假 pacman（`tests/cli.rs`）。
 
 ## 2. Mote Software · 软件中心
 

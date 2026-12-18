@@ -1,5 +1,8 @@
 use cpui::{App, Color, CursorIcon, Options, Theme, Tone, Ui};
-use mote_catalog::{App as CatalogApp, Catalog};
+use mote_catalog::{
+    App as CatalogApp, Catalog, PackageInfo, PreviewPackage, TransactionPreview, package_infos,
+    preview_install, preview_remove,
+};
 use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -53,6 +56,11 @@ fn category_label(id: &str) -> String {
 
 enum JobResult {
     Loaded(Result<BTreeSet<String>, String>),
+    Detail {
+        id: String,
+        info: Result<Vec<PackageInfo>, String>,
+        plan: Result<TransactionPreview, String>,
+    },
     Action {
         id: String,
         name: String,
@@ -213,6 +221,15 @@ impl Software {
                 self.message = err;
                 self.tone = Tone::Danger;
             }
+            Some(Ok(JobResult::Detail { id, info, plan })) => {
+                self.rx = None;
+                if let Route::Detail(state) = &mut self.route
+                    && state.app.id == id
+                {
+                    state.info = Some(info);
+                    state.plan = Some(plan);
+                }
+            }
             Some(Ok(JobResult::Action {
                 id,
                 name,
@@ -316,6 +333,98 @@ impl Software {
         }
     }
 
+    fn fill_demo_detail(&self, state: &mut DetailState) {
+        let installed = self.installed.clone().unwrap_or_default();
+        let is_installed = !state.app.packages.is_empty()
+            && state.app.packages.iter().all(|p| installed.contains(p));
+        let infos = state
+            .app
+            .packages
+            .iter()
+            .map(|pkg| PackageInfo {
+                repository: state.app.source.clone(),
+                name: pkg.clone(),
+                version: "1.0 (预览)".into(),
+                description: state.app.description.clone(),
+                licenses: vec!["MIT".into()],
+                depends: Vec::new(),
+                download_size: Some(1024 * 1024),
+                installed_size: Some(4 * 1024 * 1024),
+                url: String::new(),
+            })
+            .collect();
+        state.info = Some(Ok(infos));
+        let packages: Vec<PreviewPackage> = state
+            .app
+            .packages
+            .iter()
+            .map(|pkg| PreviewPackage {
+                repository: state.app.source.clone(),
+                name: pkg.clone(),
+                version: "1.0 (预览)".into(),
+                download_size: if is_installed {
+                    None
+                } else {
+                    Some(1024 * 1024)
+                },
+            })
+            .collect();
+        let total_download_size = if is_installed {
+            0
+        } else {
+            1024 * 1024 * state.app.packages.len() as u64
+        };
+        state.plan = Some(Ok(TransactionPreview {
+            packages,
+            total_download_size,
+        }));
+    }
+
+    fn open_detail(&mut self, app: CatalogApp, ui: &mut Ui<'_>) {
+        let mut state = DetailState::new(app.clone());
+        if self.preview {
+            self.fill_demo_detail(&mut state);
+            self.route = Route::Detail(state);
+            self.message.clear();
+            return;
+        }
+        let installed = self.installed.clone().unwrap_or_default();
+        let is_installed =
+            !app.packages.is_empty() && app.packages.iter().all(|p| installed.contains(p));
+        let pending = app.pending;
+        let specs = if pending {
+            Vec::new()
+        } else if is_installed {
+            app.packages.clone()
+        } else {
+            self.catalog.plan(&app.id).unwrap_or_default()
+        };
+        let packages = app.packages.clone();
+        let id = app.id.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let wake = ui.waker();
+        thread::spawn(move || {
+            let info = if pending || specs.is_empty() {
+                Ok(Vec::new())
+            } else {
+                package_infos(&specs)
+            };
+            let plan = if pending {
+                Ok(TransactionPreview::default())
+            } else if is_installed {
+                preview_remove(&packages)
+            } else {
+                preview_install(&specs)
+            };
+            let _ = tx.send(JobResult::Detail { id, info, plan });
+            wake.wake();
+        });
+        self.route = Route::Detail(state);
+        self.message.clear();
+        ui.request_repaint();
+    }
+
     fn detail_body(&mut self, ui: &mut Ui<'_>) {
         let installed = self.installed.clone().unwrap_or_default();
         let busy = self.busy.is_some();
@@ -334,6 +443,7 @@ impl Software {
         match action {
             Some(DetailAction::Back) => {
                 self.route = Route::Catalog;
+                self.rx = None;
                 self.message.clear();
             }
             Some(DetailAction::Install) => self.perform(&app, true, ui),
@@ -461,8 +571,7 @@ impl Software {
                     .text_sm();
             });
             if let Some(app) = open {
-                self.route = Route::Detail(DetailState::new(app));
-                self.message.clear();
+                self.open_detail(app, ui);
             }
         });
     }
@@ -555,10 +664,15 @@ mod tests {
             _ => unreachable!(),
         }
         h.click(Role::Button, "安装 Kitty");
+        assert!(!h.app.installed.as_ref().unwrap().contains("kitty"));
+        assert!(h.find(Role::Button, "确认安装 Kitty").is_some());
+        h.click(Role::Button, "确认安装 Kitty");
         assert!(h.app.installed.as_ref().unwrap().contains("kitty"));
         assert!(h.app.message.contains("预览"));
         h.settle();
         h.click(Role::Button, "卸载 Kitty");
+        assert!(h.app.installed.as_ref().unwrap().contains("kitty"));
+        h.click(Role::Button, "确认卸载 Kitty");
         assert!(!h.app.installed.as_ref().unwrap().contains("kitty"));
         h.click(Role::Button, "返回软件列表");
         assert!(matches!(h.app.route, Route::Catalog));
@@ -568,6 +682,25 @@ mod tests {
             Route::Detail(state) => assert_eq!(state.preview, 0),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn detail_shows_metadata_plan_and_cancel() {
+        let mut h = preview();
+        h.click(Role::Button, "查看详情 Kitty");
+        h.settle();
+        assert!(h.find(Role::Label, "软件包元数据").is_some());
+        assert!(h.find(Role::Label, "安装计划").is_some());
+        assert!(h.find(Role::Label, "kitty 1.0 (预览)").is_some());
+        assert!(h.find(Role::Label, "共 1 个包 · 下载 1.00 MiB").is_some());
+
+        h.click(Role::Button, "安装 Kitty");
+        h.settle();
+        assert!(h.find(Role::Button, "确认安装 Kitty").is_some());
+        h.click(Role::Button, "取消");
+        h.settle();
+        assert!(h.find(Role::Button, "确认安装 Kitty").is_none());
+        assert!(!h.app.installed.as_ref().unwrap().contains("kitty"));
     }
 
     #[test]
@@ -612,11 +745,15 @@ mod tests {
         h.settle();
         h.assert_snapshot("software");
         let foot = h.app.catalog.find("foot").unwrap().clone();
-        h.app.route = Route::Detail(DetailState::new(foot));
+        let mut state = DetailState::new(foot);
+        h.app.fill_demo_detail(&mut state);
+        h.app.route = Route::Detail(state);
         h.settle();
         h.assert_snapshot("software-detail");
         let vykar = h.app.catalog.find("vykar").unwrap().clone();
-        h.app.route = Route::Detail(DetailState::new(vykar));
+        let mut state = DetailState::new(vykar);
+        h.app.fill_demo_detail(&mut state);
+        h.app.route = Route::Detail(state);
         h.settle();
         h.assert_snapshot("software-detail-pending");
     }
