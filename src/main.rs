@@ -204,6 +204,7 @@ fn run_local(args: &[&str], json: bool) -> Result<(), String> {
     let mut artifact_sha256: Option<String> = None;
     let mut reviewed = false;
     let mut dry_run = false;
+    let mut offline = false;
     let mut index = 1usize;
     while index < args.len() {
         match args[index] {
@@ -231,6 +232,7 @@ fn run_local(args: &[&str], json: bool) -> Result<(), String> {
             }
             "--reviewed" => reviewed = true,
             "--dry-run" => dry_run = true,
+            "--offline" => offline = true,
             other if other.starts_with("--") => {
                 return Err(format!("未知选项：{other}"));
             }
@@ -339,14 +341,17 @@ fn run_local(args: &[&str], json: bool) -> Result<(), String> {
             local::validate_package(&package)?;
             manifest.upsert(package.clone());
             let manifest_file = manifest.save()?;
+            let snapshot = local::save_review_snapshot(&id, std::path::Path::new(path))?;
             if json {
                 println!(
-                    "{{\"path\":{},\"package\":{}}}",
+                    "{{\"path\":{},\"snapshot\":{},\"package\":{}}}",
                     json_escape(&manifest_file.display().to_string()),
+                    json_escape(&snapshot.display().to_string()),
                     local_package_json(&package)
                 );
             } else {
                 println!("recorded {} -> {}", package.id, manifest_file.display());
+                println!("reviewed snapshot -> {}", snapshot.display());
                 print_local_package_plain(&package);
             }
             Ok(())
@@ -361,6 +366,7 @@ fn run_local(args: &[&str], json: bool) -> Result<(), String> {
                 .remove(target)
                 .ok_or_else(|| format!("未知本地条目：{target}"))?;
             let manifest_file = manifest.save()?;
+            local::remove_review_snapshot(&removed.id)?;
             if json {
                 println!(
                     "{{\"path\":{},\"removed\":{}}}",
@@ -372,10 +378,34 @@ fn run_local(args: &[&str], json: bool) -> Result<(), String> {
             }
             Ok(())
         }
+        "diff" => {
+            let path = require_one(&positionals, "local diff")?;
+            let id = id.ok_or("local diff 需要 --id")?;
+            let diff = local::diff_reviewed(&id, std::path::Path::new(path))?;
+            if json {
+                println!(
+                    "{{\"id\":{},\"identical\":{},\"reviewed_sha256\":{},\"current_sha256\":{},\"diff\":{}}}",
+                    json_escape(&diff.id),
+                    diff.identical,
+                    json_escape(&diff.reviewed_sha256),
+                    json_escape(&diff.current_sha256),
+                    json_escape(&diff.diff)
+                );
+            } else if diff.identical {
+                println!(
+                    "no changes since reviewed snapshot ({})",
+                    diff.reviewed_sha256
+                );
+            } else {
+                print!("{}", diff.diff);
+            }
+            Ok(())
+        }
         "build" => {
             let path = require_one(&positionals, "local build")?;
             let id = id.ok_or("local build 需要 --id")?;
-            let result = local::build_pkgbuild(std::path::Path::new(path), &id, reviewed, dry_run)?;
+            let result =
+                local::build_pkgbuild(std::path::Path::new(path), &id, reviewed, dry_run, offline)?;
             if json {
                 println!("{}", build_result_json(&result));
             } else if result.dry_run {

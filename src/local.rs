@@ -636,13 +636,97 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-/// Build a reviewed local PKGBUILD with makepkg in a fresh work directory.
-/// Never runs as root, never installs anything and never touches pacman.
+fn review_snapshot_path(id: &str) -> Result<PathBuf, String> {
+    if !valid_name(id) {
+        return Err(format!("本地条目 id 无效：{id:?}"));
+    }
+    let manifest = manifest_path()?;
+    let base = manifest
+        .parent()
+        .ok_or_else(|| "无法定位本地清单目录".to_string())?;
+    Ok(base.join("local-review").join(id).join("PKGBUILD"))
+}
+
+pub fn save_review_snapshot(id: &str, pkgbuild: &Path) -> Result<PathBuf, String> {
+    let source = resolve_pkgbuild(pkgbuild)?;
+    let bytes = fs::read(&source).map_err(|e| format!("无法读取 {}：{e}", source.display()))?;
+    let path = review_snapshot_path(id)?;
+    write_atomic(&path, &String::from_utf8_lossy(&bytes))?;
+    Ok(path)
+}
+
+pub fn remove_review_snapshot(id: &str) -> Result<(), String> {
+    let path = review_snapshot_path(id)?;
+    if let Some(dir) = path.parent() {
+        if dir.exists() {
+            fs::remove_dir_all(dir).map_err(|e| format!("无法删除审阅快照：{e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewDiff {
+    pub id: String,
+    pub identical: bool,
+    pub reviewed_sha256: String,
+    pub current_sha256: String,
+    pub diff: String,
+}
+
+pub fn diff_reviewed(id: &str, current: &Path) -> Result<ReviewDiff, String> {
+    let snapshot = review_snapshot_path(id)?;
+    if !snapshot.is_file() {
+        return Err(format!("尚无已审阅快照：{id}"));
+    }
+    let current_file = resolve_pkgbuild(current)?;
+    let reviewed_bytes = fs::read(&snapshot).map_err(|e| format!("无法读取审阅快照：{e}"))?;
+    let current_bytes =
+        fs::read(&current_file).map_err(|e| format!("无法读取 {}：{e}", current_file.display()))?;
+    let reviewed_sha256 = sha256_hex(&reviewed_bytes);
+    let current_sha256 = sha256_hex(&current_bytes);
+    let identical = reviewed_bytes == current_bytes;
+    let diff = if identical {
+        String::new()
+    } else {
+        let output = Command::new("diff")
+            .args([
+                "-u",
+                "--label",
+                "reviewed",
+                "--label",
+                "current",
+                &snapshot.display().to_string(),
+                &current_file.display().to_string(),
+            ])
+            .output()
+            .map_err(|e| format!("无法运行 diff：{e}"))?;
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            return Err(format!(
+                "diff 失败：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    Ok(ReviewDiff {
+        id: id.to_string(),
+        identical,
+        reviewed_sha256,
+        current_sha256,
+        diff,
+    })
+}
+
+/// Build a reviewed local PKGBUILD with makepkg inside a bubblewrap sandbox
+/// in a fresh work directory. Requires bwrap for filesystem isolation, never
+/// runs as root, never installs anything and never touches pacman.
 pub fn build_pkgbuild(
     path: &Path,
     id: &str,
     reviewed: bool,
     dry_run: bool,
+    offline: bool,
 ) -> Result<BuildResult, String> {
     if !valid_name(id) {
         return Err(format!("本地条目 id 无效：{id:?}"));
@@ -661,6 +745,16 @@ pub fn build_pkgbuild(
         find_in_path(&makepkg.to_string_lossy())
             .ok_or_else(|| "未找到 makepkg（请先安装 base-devel 或检查 PATH）".to_string())?
     };
+    let bwrap = env::var_os("MOTE_BWRAP_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("bwrap"));
+    let bwrap_path = if bwrap.is_absolute() {
+        ensure_executable(&bwrap)?
+    } else {
+        find_in_path(&bwrap.to_string_lossy()).ok_or_else(|| {
+            "未找到 bwrap（请安装 bubblewrap；本地构建必须使用文件系统隔离）".to_string()
+        })?
+    };
     if !dry_run && !reviewed {
         return Err("本地构建前必须先审阅 PKGBUILD，并显式传入 --reviewed".into());
     }
@@ -672,37 +766,104 @@ pub fn build_pkgbuild(
         .join("mote/build")
         .join(format!("{id}-{}", &info.sha256[..12]));
     let src_dir = work_dir.join("src");
+    let home_dir = work_dir.join("home");
     let pkgdest = work_dir.join("pkgs");
     let srcdest = work_dir.join("sources");
     let builddir = work_dir.join("build");
     let logdest = work_dir.join("logs");
     let tmpdir = work_dir.join("tmp");
-    let command = vec![
-        sh_quote(&makepkg_path.display().to_string()),
+    let mut command = vec![
+        sh_quote(&bwrap_path.display().to_string()),
+        "--die-with-parent".into(),
+        "--ro-bind".into(),
+        "/".into(),
+        "/".into(),
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+        "--bind".into(),
+        sh_quote(&work_dir.display().to_string()),
+        sh_quote(&work_dir.display().to_string()),
+        "--chdir".into(),
+        sh_quote(&src_dir.display().to_string()),
+    ];
+    if offline {
+        command.push("--unshare-net".into());
+    }
+    command.push("--".into());
+    command.push(sh_quote(&makepkg_path.display().to_string()));
+    command.extend([
         "--cleanbuild".into(),
         "--force".into(),
         "--noconfirm".into(),
-    ];
+    ]);
     if !dry_run {
         if work_dir.exists() {
             fs::remove_dir_all(&work_dir).map_err(|e| format!("无法清理旧工作目录：{e}"))?;
         }
         copy_tree(dir, &src_dir)?;
-        for dir in [&pkgdest, &srcdest, &builddir, &logdest, &tmpdir] {
+        for dir in [&home_dir, &pkgdest, &srcdest, &builddir, &logdest, &tmpdir] {
             fs::create_dir_all(dir).map_err(|e| format!("无法创建 {}：{e}", dir.display()))?;
         }
-        let output = Command::new(&makepkg_path)
-            .args(["--cleanbuild", "--force", "--noconfirm"])
+        let work = work_dir.display().to_string();
+        let src = src_dir.display().to_string();
+        let makepkg_s = makepkg_path.display().to_string();
+        let mut args = vec![
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--bind",
+            work.as_str(),
+            work.as_str(),
+            "--chdir",
+            src.as_str(),
+        ];
+        if offline {
+            args.push("--unshare-net");
+        }
+        args.push("--");
+        args.push(makepkg_s.as_str());
+        args.extend(["--cleanbuild", "--force", "--noconfirm"]);
+        let source_dir = srcdest.display().to_string();
+        let build_dir = builddir.display().to_string();
+        let pkg_dir = pkgdest.display().to_string();
+        let log_dir = logdest.display().to_string();
+        let tmp_dir = tmpdir.display().to_string();
+        let home = home_dir.display().to_string();
+        let cargo_home = home_dir.join(".cargo").display().to_string();
+        let user = env::var("USER").unwrap_or_else(|_| "user".into());
+        let path_env = env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
+        let output = Command::new(&bwrap_path)
+            .args(args)
             .current_dir(&src_dir)
-            .env("PKGDEST", &pkgdest)
-            .env("SRCDEST", &srcdest)
-            .env("BUILDDIR", &builddir)
-            .env("SRCPKGDEST", &logdest)
-            .env("LOGDEST", &logdest)
-            .env("TMPDIR", &tmpdir)
+            .env_clear()
+            .env("PATH", path_env)
+            .env("USER", &user)
+            .env("LOGNAME", &user)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home_dir.join(".config"))
+            .env("XDG_CACHE_HOME", home_dir.join(".cache"))
+            .env("CARGO_HOME", cargo_home)
+            .env("PKGDEST", &pkg_dir)
+            .env("SRCDEST", &source_dir)
+            .env("BUILDDIR", &build_dir)
+            .env("SRCPKGDEST", &log_dir)
+            .env("LOGDEST", &log_dir)
+            .env("TMPDIR", &tmp_dir)
+            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("无法启动 makepkg：{e}"))?;
+            .map_err(|e| format!("无法启动 bwrap/makepkg：{e}"))?;
         if !output.status.success() {
             let mut text = format!(
                 "{}{}",
@@ -712,7 +873,7 @@ pub fn build_pkgbuild(
             let mut tail: String = text.trim().chars().rev().take(600).collect();
             tail = tail.chars().rev().collect();
             text.clear();
-            return Err(format!("makepkg 构建失败：{tail}"));
+            return Err(format!("隔离构建失败：{tail}"));
         }
     }
     let mut artifacts = Vec::new();

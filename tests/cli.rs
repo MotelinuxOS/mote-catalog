@@ -291,17 +291,50 @@ fn review_record_and_remove_manage_manifest() {
     ]);
     assert!(update.status.success());
     assert!(config.join("mote/local-packages.toml.bak").exists());
+    assert!(config.join("mote/local-review/demo/PKGBUILD").exists());
     let list = run(&["local", "list", "--json"]);
     let text = String::from_utf8(list.stdout).unwrap();
     assert!(text.contains("\"status\":\"built\""));
     assert!(text.contains("\"installed_version\":\"1.0-1\""));
     assert!(run(&["local", "validate"]).status.success());
 
+    let same = run(&[
+        "local",
+        "diff",
+        pkgdir.to_str().unwrap(),
+        "--id",
+        "demo",
+        "--json",
+    ]);
+    assert!(same.status.success());
+    assert!(String::from_utf8(same.stdout)
+        .unwrap()
+        .contains("\"identical\":true"));
+
+    let pkgbuild = pkgdir.join("PKGBUILD");
+    let reviewed = fs::read_to_string(&pkgbuild).unwrap();
+    fs::write(&pkgbuild, reviewed.replace("pkgver=1.0", "pkgver=1.1")).unwrap();
+    let changed = run(&[
+        "local",
+        "diff",
+        pkgdir.to_str().unwrap(),
+        "--id",
+        "demo",
+        "--json",
+    ]);
+    assert!(changed.status.success());
+    let text = String::from_utf8(changed.stdout).unwrap();
+    assert!(text.contains("\"identical\":false"));
+    assert!(text.contains("-pkgver=1.0"));
+    assert!(text.contains("+pkgver=1.1"));
+    fs::write(&pkgbuild, &reviewed).unwrap();
+
     let remove = run(&["local", "remove", "demo", "--json"]);
     assert!(remove.status.success());
     assert!(String::from_utf8(remove.stdout)
         .unwrap()
         .contains("\"pkgbase\":\"demo\""));
+    assert!(!config.join("mote/local-review/demo").exists());
     let list = run(&["local", "list", "--json"]);
     assert!(String::from_utf8(list.stdout)
         .unwrap()
@@ -333,6 +366,15 @@ fn build_requires_reviewed_and_uses_isolated_workdir() {
     let mut perms = fs::metadata(&fake_makepkg).unwrap().permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&fake_makepkg, perms).unwrap();
+    let fake_bwrap = root.join("bwrap");
+    fs::write(
+        &fake_bwrap,
+        "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_bwrap).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_bwrap, perms).unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_motectl"))
             .args(args)
@@ -340,6 +382,7 @@ fn build_requires_reviewed_and_uses_isolated_workdir() {
             .env("XDG_CACHE_HOME", &cache)
             .env("HOME", &root)
             .env("MOTE_MAKEPKG_BIN", &fake_makepkg)
+            .env("MOTE_BWRAP_BIN", &fake_bwrap)
             .output()
             .unwrap()
     };
@@ -362,6 +405,22 @@ fn build_requires_reviewed_and_uses_isolated_workdir() {
     assert!(text.contains("\"dry_run\":true"));
     assert!(text.contains("\"artifacts\":[]"));
     assert!(text.contains("mote/build/demo-"));
+    assert!(text.contains("--ro-bind"));
+
+    let offline = run(&[
+        "local",
+        "build",
+        pkgdir.to_str().unwrap(),
+        "--id",
+        "demo",
+        "--dry-run",
+        "--offline",
+        "--json",
+    ]);
+    assert!(offline.status.success());
+    assert!(String::from_utf8(offline.stdout)
+        .unwrap()
+        .contains("--unshare-net"));
 
     let build = run(&[
         "local",
