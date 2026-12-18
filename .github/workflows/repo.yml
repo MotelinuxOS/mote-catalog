@@ -25,7 +25,7 @@ jobs:
     steps:
       - name: Prepare disposable Arch environment
         run: |
-          pacman -Syu --noconfirm --needed base-devel git rust gnupg libarchive
+          pacman -Syu --noconfirm --needed base-devel git rust gnupg libarchive librsvg hicolor-icon-theme
           useradd -m builder
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -55,7 +55,8 @@ jobs:
         run: |
           set -eu
           runuser -u builder -- env HOME=/home/builder MOTE_SIGN_KEY="$MOTE_SIGN_KEY" \
-            bash -c 'cd /home/builder/work/mote-catalog
+            bash -c 'set -eu
+              cd /home/builder/work/mote-catalog
               cargo test --locked
               (cd software && cargo test --locked)
               ../mote-destop/scripts/build-packages.sh
