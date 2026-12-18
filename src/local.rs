@@ -647,6 +647,18 @@ fn review_snapshot_path(id: &str) -> Result<PathBuf, String> {
     Ok(base.join("local-review").join(id).join("PKGBUILD"))
 }
 
+pub fn review_snapshot(id: &str) -> Result<Option<(PathBuf, PkgbuildInfo)>, String> {
+    let path = review_snapshot_path(id)?;
+    match fs::metadata(&path) {
+        Ok(_) => {
+            let info = review_pkgbuild(&path)?;
+            Ok(Some((path, info)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("无法读取审阅快照：{e}")),
+    }
+}
+
 pub fn save_review_snapshot(id: &str, pkgbuild: &Path) -> Result<PathBuf, String> {
     let source = resolve_pkgbuild(pkgbuild)?;
     let bytes = fs::read(&source).map_err(|e| format!("无法读取 {}：{e}", source.display()))?;

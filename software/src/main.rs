@@ -11,7 +11,9 @@ use std::thread;
 
 mod detail;
 mod leftover;
+mod local_page;
 use detail::{CleanupState, DetailAction, DetailState};
+use local_page::{LocalAction, LocalState};
 
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 640;
@@ -88,8 +90,8 @@ fn scan_leftovers(
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for identity in identities {
-        for candidate in leftover::scan_home(&home, identity)
-            .map_err(|e| format!("扫描残留失败：{e}"))?
+        for candidate in
+            leftover::scan_home(&home, identity).map_err(|e| format!("扫描残留失败：{e}"))?
         {
             if seen.insert(candidate.path.clone()) {
                 out.push(candidate);
@@ -154,6 +156,7 @@ fn run_pacman(args: &[String]) -> Result<(), String> {
 enum Route {
     Catalog,
     Detail(DetailState),
+    Local(LocalState),
 }
 
 struct Software {
@@ -322,13 +325,7 @@ impl Software {
         }
     }
 
-    fn perform(
-        &mut self,
-        app: &CatalogApp,
-        install: bool,
-        remove_orphans: bool,
-        ui: &mut Ui<'_>,
-    ) {
+    fn perform(&mut self, app: &CatalogApp, install: bool, remove_orphans: bool, ui: &mut Ui<'_>) {
         if self.busy.is_some() || app.pending {
             return;
         }
@@ -354,7 +351,11 @@ impl Software {
                 self.message = format!(
                     "预览：已模拟卸载 {}{}",
                     app.name,
-                    if remove_orphans { "（含孤儿依赖）" } else { "" }
+                    if remove_orphans {
+                        "（含孤儿依赖）"
+                    } else {
+                        ""
+                    }
                 );
             }
             self.installed = Some(set);
@@ -446,10 +447,34 @@ impl Software {
     }
 
     fn body(&mut self, ui: &mut Ui<'_>) {
-        if matches!(&self.route, Route::Catalog) {
-            self.catalog_body(ui);
-        } else {
+        let detail = matches!(&self.route, Route::Detail(_));
+        let local = matches!(&self.route, Route::Local(_));
+        if detail {
             self.detail_body(ui);
+        } else if local {
+            self.local_body(ui);
+        } else {
+            self.catalog_body(ui);
+        }
+    }
+
+    fn local_body(&mut self, ui: &mut Ui<'_>) {
+        let action = if let Route::Local(state) = &self.route {
+            local_page::view(ui, state)
+        } else {
+            None
+        };
+        match action {
+            Some(LocalAction::Back) => self.route = Route::Catalog,
+            Some(LocalAction::Refresh) => {
+                self.route = Route::Local(LocalState::load(self.preview));
+            }
+            Some(LocalAction::Select(index)) => {
+                if let Route::Local(state) = &mut self.route {
+                    state.select(index);
+                }
+            }
+            None => {}
         }
     }
 
@@ -559,7 +584,7 @@ impl Software {
                 let action = detail::view(ui, state, done, partial, busy, preview, &message, tone);
                 (state.app.clone(), action, state.remove_orphans)
             }
-            Route::Catalog => return,
+            Route::Catalog | Route::Local(_) => return,
         };
         match action {
             Some(DetailAction::Back) => {
@@ -584,7 +609,7 @@ impl Software {
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default(),
-                    Route::Catalog => Vec::new(),
+                    Route::Catalog | Route::Local(_) => Vec::new(),
                 };
                 if !paths.is_empty() {
                     self.perform_cleanup(&app.id, paths, ui);
@@ -600,6 +625,7 @@ impl Software {
     }
 
     fn catalog_body(&mut self, ui: &mut Ui<'_>) {
+        let mut open_local = false;
         ui.column().p(20).w_fill().h_fill().gap(12).children(|ui| {
             ui.row().w_fill().items_center().gap(10).children(|ui| {
                 ui.image(&self.logo).size(32, 32);
@@ -607,6 +633,15 @@ impl Software {
                 ui.spacer();
                 if self.preview {
                     tag(ui, "预览模式", true);
+                }
+                if ui
+                    .button("本地来源")
+                    .outline()
+                    .small()
+                    .disabled(self.busy.is_some() || self.rx.is_some())
+                    .clicked()
+                {
+                    open_local = true;
                 }
                 if ui
                     .button("刷新")
@@ -721,6 +756,9 @@ impl Software {
                 self.open_detail(app, ui);
             }
         });
+        if open_local {
+            self.route = Route::Local(LocalState::load(self.preview));
+        }
     }
 }
 
@@ -752,9 +790,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match arg.as_str() {
             "--preview" => preview = true,
             "--leftover-scan" => {
-                let package = args
-                    .next()
-                    .ok_or("--leftover-scan 需要一个包名")?;
+                let package = args.next().ok_or("--leftover-scan 需要一个包名")?;
                 leftover_scan = Some(package);
             }
             "--help" | "-h" => {
@@ -898,6 +934,20 @@ mod tests {
         h.settle();
         assert!(h.find(Role::Label, "Foot").is_some());
         assert!(h.find(Role::Label, "Thunar").is_none());
+    }
+
+    #[test]
+    fn local_page_shows_manifest_and_reviewed_pkgbuild() {
+        let mut h = preview();
+        h.click(Role::Button, "本地来源");
+        h.settle();
+        assert!(matches!(h.app.route, Route::Local(_)));
+        assert!(h.find(Role::Button, "本地条目 demo").is_some());
+        assert!(h.find(Role::Label, "demo 1.0-1").is_some());
+        assert!(h.find(Role::Label, "pkgver=1.0").is_some());
+        h.click(Role::Button, "返回软件目录");
+        h.settle();
+        assert!(matches!(h.app.route, Route::Catalog));
     }
 
     #[test]
