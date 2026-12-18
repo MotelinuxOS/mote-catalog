@@ -32,9 +32,9 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          repository: ${{ github.repository_owner }}/mote-destop
-          path: mote-destop-src
-          token: ${{ secrets.MOTE_DESTTOP_READ_TOKEN || github.token }}
+          repository: ${{ github.repository_owner }}/mote-desktop
+          path: mote-desktop-src
+          token: ${{ secrets.MOTE_DESKTOP_READ_TOKEN || github.token }}
           persist-credentials: false
       - name: Import signing key and stage source
         env:
@@ -42,27 +42,29 @@ jobs:
         run: |
           set -eu
           [ -n "$MOTE_GPG_PRIVATE_KEY" ] || { echo "missing MOTE_GPG_PRIVATE_KEY in the protected release environment" >&2; exit 1; }
-          install -d -m 700 -o builder -g builder /home/builder/.gnupg /home/builder/work/mote-catalog /home/builder/work/mote-destop
+          install -d -m 700 -o builder -g builder /home/builder/.gnupg /home/builder/work/mote-catalog /home/builder/work/mote-desktop
           printf '%s\n' "$MOTE_GPG_PRIVATE_KEY" | runuser -u builder -- env HOME=/home/builder gpg --batch --import
           key_id=$(runuser -u builder -- env HOME=/home/builder gpg --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')
           [ -n "$key_id" ] || { echo "no secret key found after import" >&2; exit 1; }
           echo "MOTE_SIGN_KEY=$key_id" >> "$GITHUB_ENV"
           tar --exclude=.git --exclude=target --exclude='*/target' --exclude=software/target -cf - . \
             | runuser -u builder -- tar -xf - -C /home/builder/work/mote-catalog
-          tar -C mote-destop-src --exclude=.git --exclude=target --exclude='*/target' -cf - . \
-            | runuser -u builder -- tar -xf - -C /home/builder/work/mote-destop
+          tar -C mote-desktop-src --exclude=.git --exclude=target --exclude='*/target' -cf - . \
+            | runuser -u builder -- tar -xf - -C /home/builder/work/mote-desktop
       - name: Build, sign, verify and stage static repository
         run: |
           set -eu
-          runuser -u builder -- env HOME=/home/builder MOTE_SIGN_KEY="$MOTE_SIGN_KEY" \
+          live_url="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}/x86_64"
+          runuser -u builder -- env HOME=/home/builder MOTE_SIGN_KEY="$MOTE_SIGN_KEY" MOTE_LIVE_REPO_URL="$live_url" \
             bash -c 'set -eu
               cd /home/builder/work/mote-catalog
               cargo test --locked
               (cd software && cargo test --locked)
-              ../mote-destop/scripts/build-packages.sh
-              scripts/verify-repo.sh ../mote-destop/dist/repo/x86_64
-              scripts/stage-pages.sh ../mote-destop/dist/repo/x86_64 dist/pages
-              gpg --batch --armor --export "$MOTE_SIGN_KEY" > dist/pages/x86_64/mote-keyring.asc'
+              ../mote-desktop/scripts/build-packages.sh
+              scripts/verify-repo.sh ../mote-desktop/dist/repo/x86_64
+              scripts/stage-pages.sh ../mote-desktop/dist/repo/x86_64 dist/pages
+              gpg --batch --armor --export "$MOTE_SIGN_KEY" > dist/pages/x86_64/mote-keyring.asc
+              scripts/retain-previous-repo.sh "$MOTE_LIVE_REPO_URL" dist/pages'
       - name: Collect staged pages artifact
         run: |
           rm -rf -- dist/pages
