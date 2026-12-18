@@ -1,3 +1,4 @@
+use mote_catalog::local::sha256_hex;
 use std::{
     env, fs,
     os::unix::fs::PermissionsExt,
@@ -442,6 +443,117 @@ fn build_requires_reviewed_and_uses_isolated_workdir() {
     assert!(text.contains("\"size\":14"));
     assert!(!config.join("mote/local-packages.toml").exists());
     assert!(cache.join("mote/build").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn write_script(path: &PathBuf, content: &str) {
+    fs::write(path, content).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+#[test]
+fn local_install_previews_and_installs_with_verified_artifact() {
+    let root = temp_root("local-install");
+    let config = root.join("config");
+    let cache = root.join("cache");
+    let pkgdir = root.join("pkg");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    write_pkgbuild(&pkgdir);
+    let pkgbuild_sha = sha256_hex(&fs::read(pkgdir.join("PKGBUILD")).unwrap());
+    let artifact = cache
+        .join("mote/build")
+        .join(format!("demo-{}", &pkgbuild_sha[..12]))
+        .join("pkgs/demo-1.0-1-x86_64.pkg.tar.zst");
+    fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+    fs::write(&artifact, b"artifact-bytes").unwrap();
+    let artifact_sha = sha256_hex(b"artifact-bytes");
+
+    let fake_pacman = root.join("pacman");
+    write_script(
+        &fake_pacman,
+        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-Si\" ]; then echo 'error: target not found: demo' >&2; exit 1; fi\ndone\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--print\" ]; then printf 'demo\\t1.0-1\\n'; exit 0; fi\ndone\nexit 0\n",
+    );
+    let conflict_pacman = root.join("pacman-conflict");
+    write_script(
+        &conflict_pacman,
+        "#!/bin/sh\nif [ \"$1\" = \"-Si\" ]; then\nprintf 'Repository : extra\\nName : demo\\nVersion : 9.9-1\\n'\nexit 0\nfi\nprintf 'demo\\t1.0-1\\n'\n",
+    );
+    let log = root.join("pkexec.log");
+    let fake_pkexec = root.join("pkexec");
+    write_script(
+        &fake_pkexec,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$PKEXEC_LOG\"\nexit 0\n",
+    );
+    let run = |args: &[&str], pacman: &PathBuf| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &root)
+            .env("MOTE_PACMAN_BIN", pacman)
+            .env("MOTE_PKEXEC_BIN", &fake_pkexec)
+            .env("PKEXEC_LOG", &log)
+            .output()
+            .unwrap()
+    };
+
+    let record = run(
+        &[
+            "local",
+            "record",
+            pkgdir.to_str().unwrap(),
+            "--id",
+            "demo",
+            "--status",
+            "built",
+            "--artifact-sha256",
+            &artifact_sha,
+        ],
+        &fake_pacman,
+    );
+    assert!(record.status.success());
+
+    fs::write(&artifact, b"tampered").unwrap();
+    let tampered = run(&["local", "install", "demo", "--dry-run"], &fake_pacman);
+    assert!(!tampered.status.success());
+    assert!(String::from_utf8_lossy(&tampered.stderr).contains("SHA-256"));
+    fs::write(&artifact, b"artifact-bytes").unwrap();
+
+    let conflict = run(&["local", "install", "demo"], &conflict_pacman);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("拒绝"));
+
+    let dry = run(
+        &["local", "install", "demo", "--dry-run", "--json"],
+        &fake_pacman,
+    );
+    assert!(dry.status.success());
+    let text = String::from_utf8(dry.stdout).unwrap();
+    assert!(text.contains("\"dry_run\":true"));
+    assert!(text.contains("\"installed\":false"));
+    assert!(text.contains("\"name\":\"demo\""));
+    assert!(text.contains("\"version\":\"1.0-1\""));
+    assert!(!log.exists());
+
+    let install = run(&["local", "install", "demo", "--json"], &fake_pacman);
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let text = String::from_utf8(install.stdout).unwrap();
+    assert!(text.contains("\"installed\":true"));
+    let log_text = fs::read_to_string(&log).unwrap();
+    assert!(log_text.contains("-U"));
+    assert!(log_text.contains("--noconfirm"));
+    assert!(log_text.contains("demo-1.0-1-x86_64.pkg.tar.zst"));
+    let list = run(&["local", "list", "--json"], &fake_pacman);
+    let text = String::from_utf8(list.stdout).unwrap();
+    assert!(text.contains("\"status\":\"installed\""));
+    assert!(text.contains("\"installed_version\":\"1.0-1\""));
     let _ = fs::remove_dir_all(&root);
 }
 

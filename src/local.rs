@@ -911,6 +911,199 @@ pub fn build_pkgbuild(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallPreview {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalInstallResult {
+    pub id: String,
+    pub dry_run: bool,
+    pub installed: bool,
+    pub artifacts: Vec<BuildArtifact>,
+    pub preview: Vec<InstallPreview>,
+    pub command: Vec<String>,
+}
+
+fn read_pacman_output(args: &[String]) -> Result<String, String> {
+    let pacman = env::var_os("MOTE_PACMAN_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/pacman"));
+    let output = Command::new(pacman)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("无法运行 pacman：{e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "pacman 预检失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn parse_u_print(text: &str) -> Result<Vec<InstallPreview>, String> {
+    let mut result = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 2 || fields[0].is_empty() || fields[1].is_empty() {
+            return Err(format!("无法解析 pacman -U 预览输出：{line}"));
+        }
+        result.push(InstallPreview {
+            name: fields[0].to_string(),
+            version: fields[1].to_string(),
+        });
+    }
+    if result.is_empty() {
+        return Err("pacman -U 预览未返回任何目标".into());
+    }
+    Ok(result)
+}
+
+/// Install a previously built local artifact after verifying its recorded SHA-256.
+/// Never overwrites packages that exist in official/[mote] repositories.
+pub fn install_local(id: &str, dry_run: bool) -> Result<LocalInstallResult, String> {
+    if !valid_name(id) {
+        return Err(format!("本地条目 id 无效：{id:?}"));
+    }
+    let mut manifest = load()?;
+    let entry = manifest
+        .find(id)
+        .cloned()
+        .ok_or_else(|| format!("未知本地条目：{id}"))?;
+    if entry.status == "review" {
+        return Err("条目尚未构建（status=review），请先 local build".into());
+    }
+    if entry.pkgbuild_sha256.is_empty() || entry.artifact_sha256.is_empty() {
+        return Err("条目缺少 pkgbuild_sha256 或 artifact_sha256，请先构建并记录".into());
+    }
+    let pkg_dir = cache_home()?
+        .join("mote/build")
+        .join(format!("{id}-{}", &entry.pkgbuild_sha256[..12]))
+        .join("pkgs");
+    let mut paths = fs::read_dir(&pkg_dir)
+        .map_err(|e| format!("无法读取构建产物目录 {}：{e}", pkg_dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(".pkg.tar."))
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+    if paths.is_empty() {
+        return Err(format!("构建产物目录为空：{}", pkg_dir.display()));
+    }
+    if paths.len() > 1 {
+        return Err("当前清单只支持单产物包；多产物包暂不支持".into());
+    }
+    let artifact = &paths[0];
+    let bytes =
+        fs::read(artifact).map_err(|e| format!("无法读取构建产物 {}：{e}", artifact.display()))?;
+    let sha = sha256_hex(&bytes);
+    if !sha.eq_ignore_ascii_case(&entry.artifact_sha256) {
+        return Err(format!(
+            "构建产物 SHA-256 与清单记录不一致（记录 {}，实际 {sha}）；请重新构建并记录",
+            entry.artifact_sha256
+        ));
+    }
+    match crate::package_infos(std::slice::from_ref(&entry.pkgbase)) {
+        Ok(list) if !list.is_empty() => {
+            return Err(format!(
+                "{} 已存在于官方或 Mote 仓库，拒绝用本地包覆盖",
+                entry.pkgbase
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.contains("target not found") => {}
+        Err(err) => return Err(format!("无法核对仓库冲突：{err}")),
+    }
+    let artifact_s = artifact.display().to_string();
+    let preview = parse_u_print(&read_pacman_output(&[
+        "-U".into(),
+        "--print".into(),
+        "--noconfirm".into(),
+        "--print-format".into(),
+        "%n\t%v".into(),
+        artifact_s.clone(),
+    ])?)?;
+    let command = vec![
+        "/usr/bin/pacman".to_string(),
+        "-U".to_string(),
+        "--noconfirm".to_string(),
+        artifact_s.clone(),
+    ];
+    let mut result = LocalInstallResult {
+        id: id.to_string(),
+        dry_run,
+        installed: false,
+        artifacts: vec![BuildArtifact {
+            path: artifact_s,
+            sha256: sha,
+            size: bytes.len() as u64,
+        }],
+        preview: preview.clone(),
+        command: command.clone(),
+    };
+    if dry_run {
+        return Ok(result);
+    }
+    let (program, args): (String, Vec<String>) = if is_root() {
+        let mut args = command.clone();
+        let program = args.remove(0);
+        (program, args)
+    } else {
+        let pkexec = env::var_os("MOTE_PKEXEC_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/usr/bin/pkexec"));
+        let mut args = vec![
+            "--disable-internal-agent".to_string(),
+            "/usr/bin/pacman".to_string(),
+        ];
+        args.extend(command.iter().skip(1).cloned());
+        result.command = {
+            let mut display = vec![pkexec.display().to_string()];
+            display.extend(args.clone());
+            display
+        };
+        (pkexec.display().to_string(), args)
+    };
+    let output = Command::new(&program)
+        .args(&args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("无法启动安装授权或 pacman：{e}"))?;
+    if !output.status.success() {
+        if matches!(output.status.code(), Some(126 | 127)) {
+            return Err("未获得管理员授权（已取消或 polkit 不可用）".into());
+        }
+        let mut text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let mut tail: String = text.trim().chars().rev().take(600).collect();
+        tail = tail.chars().rev().collect();
+        text.clear();
+        return Err(format!("pacman -U 失败：{tail}"));
+    }
+    result.installed = true;
+    let mut updated = entry;
+    updated.status = "installed".into();
+    if let Some(first) = preview.first() {
+        updated.installed_version = first.version.clone();
+    }
+    manifest.upsert(updated);
+    manifest.save()?;
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

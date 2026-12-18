@@ -174,6 +174,43 @@ fn build_result_json(result: &local::BuildResult) -> String {
     )
 }
 
+fn install_result_json(result: &local::LocalInstallResult) -> String {
+    let artifacts = result
+        .artifacts
+        .iter()
+        .map(|artifact| {
+            format!(
+                "{{\"path\":{},\"sha256\":{},\"size\":{}}}",
+                json_escape(&artifact.path),
+                json_escape(&artifact.sha256),
+                artifact.size
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let preview = result
+        .preview
+        .iter()
+        .map(|pkg| {
+            format!(
+                "{{\"name\":{},\"version\":{}}}",
+                json_escape(&pkg.name),
+                json_escape(&pkg.version)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"id\":{},\"dry_run\":{},\"installed\":{},\"artifacts\":[{}],\"preview\":[{}],\"command\":{}}}",
+        json_escape(&result.id),
+        result.dry_run,
+        result.installed,
+        artifacts,
+        preview,
+        json_string_list(&result.command)
+    )
+}
+
 fn print_pkgbuild_info_plain(info: &local::PkgbuildInfo) {
     println!("file: {}", info.file);
     println!("sha256: {}", info.sha256);
@@ -398,6 +435,34 @@ fn run_local(args: &[&str], json: bool) -> Result<(), String> {
                 );
             } else {
                 print!("{}", diff.diff);
+            }
+            Ok(())
+        }
+        "install" => {
+            let target = match positionals.as_slice() {
+                [one] => one.as_str(),
+                _ => return Err("local install 需要恰好一个条目 ID".into()),
+            };
+            let result = local::install_local(target, dry_run)?;
+            if json {
+                println!("{}", install_result_json(&result));
+            } else {
+                for artifact in &result.artifacts {
+                    println!(
+                        "artifact: {} sha256={} size={}",
+                        artifact.path,
+                        artifact.sha256,
+                        format_size(artifact.size)
+                    );
+                }
+                for pkg in &result.preview {
+                    println!("package: {} {}", pkg.name, pkg.version);
+                }
+                if result.dry_run {
+                    println!("dry-run command: {}", result.command.join(" "));
+                } else if result.installed {
+                    println!("installed {}", result.id);
+                }
             }
             Ok(())
         }

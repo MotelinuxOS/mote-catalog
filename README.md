@@ -63,9 +63,10 @@ motectl local record <PKGBUILD|dir> --id <id> [--source local|aur|github] [--ups
 motectl local diff <PKGBUILD|dir> --id <id> [--json]   # 与已审阅快照 diff
 motectl local remove <id> [--json]
 motectl local build <PKGBUILD|dir> --id <id> --reviewed [--dry-run] [--offline] [--json]
+motectl local install <id> [--dry-run] [--json]   # 校验产物 SHA-256 + 冲突检查 + 预览 + pkexec pacman -U
 ```
 
-清单 `version = 1`，条目字段：`id`、`name`、`description`、`source`（`aur`/`github`/`local`）、`upstream`（`owner/repo`）、`pkgbase`、`pkgbuild_sha256`、`artifact_sha256`、`installed_version`、`status`（`review`/`built`/`installed`/`update`/`rebuild`）、`checked_at`；未知字段拒绝。`local record/remove` 显式写清单（原子写、`.bak`、0600）；`record` 额外保存 `$XDG_CONFIG_HOME/mote/local-review/<id>/PKGBUILD` 审阅快照，`diff` 对比该快照，`remove` 一并清理。`local build` 要求普通用户 + `--reviewed` + `bwrap`（`bubblewrap` 可选安装，不进基线依赖），在独立工作目录用 bwrap 只读挂载 `/`、绑定工作目录运行 `makepkg`；`--offline` 追加 `--unshare-net`；只产出包与哈希，不安装、不调用 pacman、不写清单；尚未在 GUI 暴露。边界与后续门禁见 [ADR 0007](../Mote-destop/docs/decisions/0007-local-build-sources.md)（仓库同级时）。
+清单 `version = 1`，条目字段：`id`、`name`、`description`、`source`（`aur`/`github`/`local`）、`upstream`（`owner/repo`）、`pkgbase`、`pkgbuild_sha256`、`artifact_sha256`、`installed_version`、`status`（`review`/`built`/`installed`/`update`/`rebuild`）、`checked_at`；未知字段拒绝。`local record/remove` 显式写清单（原子写、`.bak`、0600）；`record` 额外保存 `$XDG_CONFIG_HOME/mote/local-review/<id>/PKGBUILD` 审阅快照，`diff` 对比该快照，`remove` 一并清理。`local build` 要求普通用户 + `--reviewed` + `bwrap`（`bubblewrap` 可选安装，不进基线依赖），在独立工作目录用 bwrap 只读挂载 `/`、绑定工作目录运行 `makepkg`；`--offline` 追加 `--unshare-net`；只产出包与哈希，不安装、不调用 pacman、不写清单。`local install` 校验唯一产物的 SHA-256 与清单一致、拒绝与官方/[mote] 包同名覆盖、先 `pacman -U --print` 预览；实际安装通过 `pkexec --disable-internal-agent /usr/bin/pacman -U --noconfirm`，成功后清单记录 `installed` 与版本；当前只支持单产物包、本地包无签名，尚未在 GUI 暴露。边界与后续门禁见 [ADR 0007](../Mote-destop/docs/decisions/0007-local-build-sources.md)（仓库同级时）。
 
 ## 2. Mote Software · 软件中心
 
