@@ -1,8 +1,11 @@
 use mote_catalog::{
     format_size,
     local::{self, LocalPackage},
-    package_infos, preview_install, App, Catalog, PackageInfo, TransactionPreview,
+    package_infos, preview_install,
+    render::{self, RenderOptions},
+    App, Catalog, PackageInfo, TransactionPreview,
 };
+use std::io::IsTerminal;
 
 fn json_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
@@ -798,20 +801,385 @@ fn print_preview_plain(preview: &TransactionPreview) {
     );
 }
 
-fn run() -> Result<(), String> {
-    let c = Catalog::bundled()?;
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let json = raw_args.iter().any(|a| a == "--json");
-    let args: Vec<&str> = raw_args
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorChoice {
+    Auto,
+    Never,
+    Always,
+}
+
+fn parse_color_choice(value: &str) -> Result<ColorChoice, String> {
+    match value {
+        "auto" => Ok(ColorChoice::Auto),
+        "never" => Ok(ColorChoice::Never),
+        "always" => Ok(ColorChoice::Always),
+        other => Err(format!("未知颜色模式：{other}（可用 auto|never|always）")),
+    }
+}
+
+fn terminal_width() -> usize {
+    if let Ok(cols) = std::env::var("COLUMNS") {
+        if let Ok(width) = cols.trim().parse::<usize>() {
+            if width > 0 {
+                return width;
+            }
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    unsafe {
+        #[repr(C)]
+        struct Winsize {
+            ws_row: u16,
+            ws_col: u16,
+            ws_xpixel: u16,
+            ws_ypixel: u16,
+        }
+        unsafe extern "C" {
+            fn ioctl(fd: i32, request: u64, ...) -> i32;
+        }
+        let mut ws = Winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let request: u64 = if cfg!(target_os = "macos") {
+            0x4008_7468
+        } else {
+            0x5413
+        };
+        if ioctl(1, request, &mut ws as *mut Winsize) == 0 && ws.ws_col > 0 {
+            return ws.ws_col as usize;
+        }
+    }
+    80
+}
+
+fn locale_is_utf8() -> bool {
+    for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                let lower = value.to_ascii_lowercase();
+                return lower.contains("utf-8") || lower.contains("utf8");
+            }
+        }
+    }
+    true
+}
+
+fn v1_command_label(args: &[&str]) -> String {
+    if args.first() == Some(&"providers") && args.get(1) == Some(&"list") {
+        "providers list".to_string()
+    } else {
+        args.first().copied().unwrap_or("motectl").to_string()
+    }
+}
+
+fn v1_error(command: &str, code: &str, message: &str, exit_code: i32, retryable: bool) -> (String, i32) {
+    let out = format!(
+        "{{\"schema\":\"motectl/v1\",\"command\":{},\"status\":\"error\",\"data\":null,\"warnings\":[],\"error\":{{\"code\":{},\"message\":{},\"retryable\":{},\"write_state\":\"none\"}},\"exit_code\":{}}}\n",
+        json_escape(command),
+        json_escape(code),
+        json_escape(message),
+        retryable,
+        exit_code
+    );
+    (out, exit_code)
+}
+
+fn v1_ok(command: &str, data: &str) -> (String, i32) {
+    let out = format!(
+        "{{\"schema\":\"motectl/v1\",\"command\":{},\"status\":\"ok\",\"data\":{},\"warnings\":[],\"error\":null,\"exit_code\":0}}\n",
+        json_escape(command),
+        data
+    );
+    (out, 0)
+}
+
+fn v1_partial(
+    command: &str,
+    data: &str,
+    warnings: &[(&str, String)],
+    exit_code: i32,
+) -> (String, i32) {
+    let warnings = warnings
         .iter()
-        .map(String::as_str)
-        .filter(|a| *a != "--json")
-        .collect();
+        .map(|(code, message)| {
+            format!(
+                "{{\"code\":{},\"message\":{}}}",
+                json_escape(code),
+                json_escape(message)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let out = format!(
+        "{{\"schema\":\"motectl/v1\",\"command\":{},\"status\":\"partial\",\"data\":{},\"warnings\":[{}],\"error\":null,\"exit_code\":{}}}\n",
+        json_escape(command),
+        data,
+        warnings,
+        exit_code
+    );
+    (out, exit_code)
+}
+
+fn v1_map_error(command: &str, message: &str) -> (String, i32) {
+    if message.contains("未知应用") || message.contains("未知本地条目") {
+        v1_error(command, "NOT_FOUND", message, 3, false)
+    } else if message.contains("待验证") {
+        v1_error(command, "UNVERIFIED", message, 1, false)
+    } else if message.contains("重复")
+        || message.contains("过多")
+        || message.contains("需要")
+        || message.contains("未知选项")
+    {
+        v1_error(command, "INVALID_ARGUMENT", message, 2, false)
+    } else {
+        v1_error(command, "BACKEND_ERROR", message, 7, true)
+    }
+}
+
+fn app_list_json(apps: &[App]) -> String {
+    format!(
+        "{{\"items\":[{}]}}",
+        apps.iter().map(app_json).collect::<Vec<_>>().join(",")
+    )
+}
+
+fn run_v1(args: &[&str], c: &Catalog) -> (String, i32) {
+    match args {
+        ["providers", "list"] => v1_ok("providers list", &app_list_json(c.apps())),
+        ["search"] => v1_ok(
+            "search",
+            &app_list_json(&c.apps().iter().cloned().collect::<Vec<_>>()),
+        ),
+        ["search", q] => v1_ok(
+            "search",
+            &app_list_json(&c.search(q).cloned().collect::<Vec<_>>()),
+        ),
+        ["info", id] => {
+            let Some(app) = c.find(id) else {
+                return v1_error("info", "NOT_FOUND", "未知应用", 3, false);
+            };
+            let specs = if app.pending {
+                Vec::new()
+            } else {
+                match c.plan(id) {
+                    Ok(specs) => specs,
+                    Err(err) => return v1_map_error("info", &err),
+                }
+            };
+            let infos = if specs.is_empty() {
+                Ok(Vec::new())
+            } else {
+                package_infos(&specs)
+            };
+            match infos {
+                Ok(list) => {
+                    let metadata = list
+                        .iter()
+                        .map(package_info_json)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let data = format!(
+                        "{{\"app\":{},\"metadata\":[{}],\"metadata_error\":null}}",
+                        app_json(app),
+                        metadata
+                    );
+                    v1_ok("info", &data)
+                }
+                Err(err) => {
+                    let data = format!(
+                        "{{\"app\":{},\"metadata\":null,\"metadata_error\":{}}}",
+                        app_json(app),
+                        json_escape(&err)
+                    );
+                    v1_partial(
+                        "info",
+                        &data,
+                        &[("METADATA_UNAVAILABLE", err)],
+                        4,
+                    )
+                }
+            }
+        }
+        ["plan", ids @ ..] if !ids.is_empty() => {
+            let ids: Vec<String> = ids.iter().map(|s| (*s).to_string()).collect();
+            match c.plan_many(&ids) {
+                Ok(specs) => v1_ok(
+                    "plan",
+                    &format!("{{\"specs\":{}}}", json_string_list(&specs)),
+                ),
+                Err(err) => v1_map_error("plan", &err),
+            }
+        }
+        ["preview", ids @ ..] if !ids.is_empty() => {
+            let ids: Vec<String> = ids.iter().map(|s| (*s).to_string()).collect();
+            let specs = match c.plan_many(&ids) {
+                Ok(specs) => specs,
+                Err(err) => return v1_map_error("preview", &err),
+            };
+            let preview = match preview_install(&specs) {
+                Ok(preview) => preview,
+                Err(err) => return v1_error("preview", "BACKEND_ERROR", &err, 7, true),
+            };
+            let data = format!(
+                "{{\"specs\":{},\"preview\":{}}}",
+                json_string_list(&specs),
+                preview_json(&preview)
+            );
+            v1_ok("preview", &data)
+        }
+        ["local", rest @ ..] if !rest.is_empty() => v1_error(
+            "local",
+            "UNSUPPORTED",
+            "local 子命令尚未接入 --format=json-v1",
+            2,
+            false,
+        ),
+        other => v1_error(
+            &v1_command_label(other),
+            "INVALID_ARGUMENT",
+            "未知命令或参数",
+            2,
+            false,
+        ),
+    }
+}
+
+fn help_text() -> String {
+    r#"MOTE  /  命令
+
+查询
+  providers list              读取软件目录
+  search <关键词>             搜索软件目录
+  info <应用 ID>              查看目录与包元数据
+  plan <应用 ID>...           解析安装目标
+  preview <应用 ID>...        只读事务预览
+
+本地软件
+  local list | show | validate | path
+  local review | record | diff | remove
+  local build | install | fetch-aur | fetch-github | check-updates
+
+选项
+  --plain                      无装饰文本（兼容旧输出）
+  --json                       原有 JSON 输出
+  --format=json-v1             单个 motectl/v1 JSON 对象
+  --color=auto|never|always    颜色模式
+  --ascii                      ASCII 装饰
+  --help, -h                   显示帮助
+  --version, -V                显示版本
+"#.to_string()
+}
+
+fn run() -> Result<(), String> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut json = false;
+    let mut plain = false;
+    let mut json_v1 = false;
+    let mut ascii = false;
+    let mut color_choice = ColorChoice::Auto;
+    let mut args: Vec<&str> = Vec::new();
+    let mut index = 0usize;
+    while index < raw_args.len() {
+        let arg = raw_args[index].as_str();
+        match arg {
+            "--json" => json = true,
+            "--plain" => plain = true,
+            "--ascii" => ascii = true,
+            "--color" => {
+                index += 1;
+                let value = raw_args
+                    .get(index)
+                    .ok_or("--color 需要一个值：auto|never|always")?;
+                color_choice = parse_color_choice(value)?;
+            }
+            value if value.starts_with("--color=") => {
+                color_choice = parse_color_choice(&value["--color=".len()..])?;
+            }
+            "--format" => {
+                index += 1;
+                let value = raw_args
+                    .get(index)
+                    .ok_or("--format 需要一个值：json-v1")?;
+                if value == "json-v1" {
+                    json_v1 = true;
+                } else {
+                    return Err(format!("未知输出格式：{value}（支持 json-v1）"));
+                }
+            }
+            value if value.starts_with("--format=") => {
+                let format = &value["--format=".len()..];
+                if format == "json-v1" {
+                    json_v1 = true;
+                } else {
+                    return Err(format!("未知输出格式：{format}（支持 json-v1）"));
+                }
+            }
+            other => args.push(other),
+        }
+        index += 1;
+    }
+    if args.iter().any(|a| *a == "--help" || *a == "-h") || args.as_slice() == ["help"] {
+        print!("{}", help_text());
+        return Ok(());
+    }
+    if args.iter().any(|a| *a == "--version" || *a == "-V") || args.as_slice() == ["version"] {
+        println!("motectl {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if json_v1 && (json || plain) {
+        let command = v1_command_label(&args);
+        let (out, code) = v1_error(
+            &command,
+            "INVALID_ARGUMENT",
+            "--format=json-v1 不能与 --json 或 --plain 同时使用",
+            2,
+            false,
+        );
+        print!("{out}");
+        std::process::exit(code);
+    }
+    if json_v1 {
+        let c = Catalog::bundled()?;
+        let (out, code) = run_v1(&args, &c);
+        print!("{out}");
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+    let c = Catalog::bundled()?;
+    if json && plain {
+        return Err("选项不能同时使用：--json 与 --plain".into());
+    }
+    let stdout_tty = std::io::stdout().is_terminal();
+    let interactive = stdout_tty && !json && !plain;
+    let no_color = std::env::var("NO_COLOR")
+        .map(|value| !value.is_empty())
+        .unwrap_or(false);
+    let dumb_term = std::env::var("TERM")
+        .map(|value| value == "dumb")
+        .unwrap_or(false);
+    let color = match color_choice {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => interactive && !no_color && !dumb_term,
+    };
+    let render_opts = RenderOptions::new(
+        terminal_width(),
+        color,
+        ascii || !locale_is_utf8(),
+        interactive,
+    );
     match args.as_slice() {
         ["providers", "list"] | ["search"] => {
             if json {
                 let items = c.apps().iter().map(app_json).collect::<Vec<_>>().join(",");
                 println!("[{items}]");
+            } else if interactive {
+                print!("{}", render::render_search(c.apps(), &render_opts));
             } else {
                 for app in c.apps() {
                     print_app_line(app);
@@ -823,6 +1191,9 @@ fn run() -> Result<(), String> {
             if json {
                 let items = c.search(q).map(app_json).collect::<Vec<_>>().join(",");
                 println!("[{items}]");
+            } else if interactive {
+                let apps: Vec<App> = c.search(q).cloned().collect();
+                print!("{}", render::render_search(&apps, &render_opts));
             } else {
                 for app in c.search(q) {
                     print_app_line(app);
@@ -858,6 +1229,8 @@ fn run() -> Result<(), String> {
                     metadata,
                     error
                 );
+            } else if interactive {
+                print!("{}", render::render_info(app, &infos, &render_opts));
             } else {
                 print_info_plain(app, &infos);
             }
@@ -880,6 +1253,8 @@ fn run() -> Result<(), String> {
                     preview,
                     error
                 );
+            } else if interactive {
+                print!("{}", render::render_plan(&ids, &specs, &render_opts));
             } else {
                 println!("仅预览，不执行安装：{}", specs.join(" "));
             }
@@ -895,6 +1270,8 @@ fn run() -> Result<(), String> {
                     json_string_list(&specs),
                     preview_json(&preview)
                 );
+            } else if interactive {
+                print!("{}", render::render_preview(&preview, &render_opts));
             } else {
                 print_preview_plain(&preview);
             }

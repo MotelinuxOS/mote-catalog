@@ -784,3 +784,125 @@ fn missing_pacman_reports_metadata_error_without_failing_info() {
     assert!(text.contains("\"metadata\":null"));
     assert!(text.contains("\"metadata_error\":\""));
 }
+
+#[test]
+fn render_flags_preserve_legacy_output_when_piped() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let base = run(&["search", "备份"]);
+    assert!(base.status.success());
+    let base_out = String::from_utf8(base.stdout).unwrap();
+    assert!(base_out.contains("backup\tvykar\t增量备份与数据恢复\tmote（待验证）"));
+    for args in [
+        &["search", "备份", "--plain"][..],
+        &["search", "备份", "--color=never"][..],
+        &["search", "备份", "--ascii"][..],
+    ] {
+        let out = run(args);
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), base_out);
+    }
+    let both = run(&["search", "备份", "--json", "--plain"]);
+    assert!(!both.status.success());
+    assert!(String::from_utf8_lossy(&both.stderr).contains("不能同时使用"));
+}
+
+#[test]
+fn json_v1_protocol_and_exit_codes() {
+    let fake = FakePacman::new("v1");
+    let search = fake.run(&["search", "备份", "--format=json-v1"]);
+    assert!(search.status.success());
+    assert!(search.stderr.is_empty());
+    let text = String::from_utf8(search.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"schema\":\"motectl/v1\""));
+    assert!(text.contains("\"command\":\"search\""));
+    assert!(text.contains("\"status\":\"ok\""));
+    assert!(text.contains("\"items\":[{"));
+    assert!(text.contains("\"exit_code\":0"));
+    assert!(text.contains("\"error\":null"));
+
+    let info = fake.run(&["info", "foot", "--format=json-v1"]);
+    assert!(info.status.success());
+    assert!(info.stderr.is_empty());
+    let text = String::from_utf8(info.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"metadata\":[{"));
+    assert!(text.contains("\"version\":\"1.28.0-2\""));
+    assert!(text.contains("\"metadata_error\":null"));
+
+    let plan = fake.run(&["plan", "foot", "--format=json-v1"]);
+    assert!(plan.status.success());
+    let text = String::from_utf8(plan.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"specs\":[\"extra/foot\"]"));
+    assert!(!text.contains("\"preview\":"));
+
+    let preview = fake.run(&["preview", "foot", "--format=json-v1"]);
+    assert!(preview.status.success());
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"specs\":[\"extra/foot\"]"));
+    assert!(text.contains("\"total_download_size\":1050624"));
+
+    let pending = fake.run(&["preview", "vykar", "--format=json-v1"]);
+    assert_eq!(pending.status.code(), Some(1));
+    assert!(pending.stderr.is_empty());
+    let text = String::from_utf8(pending.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"status\":\"error\""));
+    assert!(text.contains("\"code\":\"UNVERIFIED\""));
+
+    let conflict = fake.run(&["search", "备份", "--format=json-v1", "--json"]);
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(conflict.stderr.is_empty());
+    let text = String::from_utf8(conflict.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"code\":\"INVALID_ARGUMENT\""));
+
+    let local = fake.run(&["local", "list", "--format=json-v1"]);
+    assert_eq!(local.status.code(), Some(2));
+    assert!(local.stderr.is_empty());
+    let text = String::from_utf8(local.stdout).unwrap();
+    assert!(text.contains("\"code\":\"UNSUPPORTED\""));
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_motectl"))
+        .args(["info", "foot", "--format=json-v1"])
+        .env("MOTE_PACMAN_BIN", fake.root.join("does-not-exist"))
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(4));
+    assert!(missing.stderr.is_empty());
+    let text = String::from_utf8(missing.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"status\":\"partial\""));
+    assert!(text.contains("\"code\":\"METADATA_UNAVAILABLE\""));
+    assert!(text.contains("\"exit_code\":4"));
+}
+
+#[test]
+fn help_and_version_are_grouped_and_independent() {
+    let help = Command::new(env!("CARGO_BIN_EXE_motectl"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.contains("查询"));
+    assert!(text.contains("本地软件"));
+    assert!(text.contains("--format=json-v1"));
+    assert!(text.contains("preview <应用 ID>"));
+
+    let version = Command::new(env!("CARGO_BIN_EXE_motectl"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    assert!(String::from_utf8(version.stdout)
+        .unwrap()
+        .starts_with("motectl "));
+}
