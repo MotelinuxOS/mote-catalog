@@ -1327,3 +1327,56 @@ fn status_and_performance_are_read_only() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&no_proc);
 }
+
+#[test]
+fn delegated_json_v1_wraps_owner_output_and_errors() {
+    let root = temp_root("delegated-v1");
+    let fake = root.join("owner");
+    write_script(
+        &fake,
+        "#!/bin/sh\nif [ \"$1\" = \"fail\" ] || [ \"$1\" = \"set\" ] || [ \"$1\" = \"validate\" ]; then echo 'owner failed' >&2; exit 3; fi\nif [ \"$1\" = \"deny\" ]; then echo 'denied' >&2; exit 126; fi\nprintf '{\"owner\":\"ok\"}\\n'\n",
+    );
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env("MOTE_CONFIG_BIN", &fake)
+            .env("MOTE_SESSION_CONTROL_BIN", &fake)
+            .output()
+            .unwrap()
+    };
+
+    let ok = run(&["config", "info", "--format=json-v1"]);
+    assert_eq!(ok.status.code(), Some(0));
+    assert!(ok.stderr.is_empty());
+    let text = String::from_utf8(ok.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"command\":\"config\""));
+    assert!(text.contains("\"status\":\"ok\""));
+    assert!(text.contains("\"data\":{\"owner\":\"ok\"}"));
+
+    let fail = run(&["config", "set", "appearance.mode", "dark", "--format=json-v1"]);
+    assert_eq!(fail.status.code(), Some(7));
+    assert!(fail.stderr.is_empty());
+    let text = String::from_utf8(fail.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"code\":\"OWNER_FAILED\""));
+    assert!(text.contains("\"write_state\":\"unknown\""));
+
+    let read_fail = run(&["config", "validate", "--format=json-v1"]);
+    assert_eq!(read_fail.status.code(), Some(7));
+    let text = String::from_utf8(read_fail.stdout).unwrap();
+    assert!(text.contains("\"write_state\":\"none\""));
+
+    let deny = run(&["session", "deny", "--format=json-v1"]);
+    assert_eq!(deny.status.code(), Some(6));
+    assert!(deny.stderr.is_empty());
+    let text = String::from_utf8(deny.stdout).unwrap();
+    assert!(text.contains("\"code\":\"AUTHORIZATION_REQUIRED\""));
+
+    let recover = run(&["recover", "--dry-run", "--format=json-v1"]);
+    assert_eq!(recover.status.code(), Some(0));
+    assert!(String::from_utf8(recover.stdout)
+        .unwrap()
+        .contains("\"command\":\"recover\""));
+    let _ = fs::remove_dir_all(&root);
+}

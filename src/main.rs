@@ -1410,16 +1410,28 @@ fn v1_command_label(args: &[&str]) -> String {
     }
 }
 
-fn v1_error(command: &str, code: &str, message: &str, exit_code: i32, retryable: bool) -> (String, i32) {
+fn v1_error_with_state(
+    command: &str,
+    code: &str,
+    message: &str,
+    exit_code: i32,
+    retryable: bool,
+    write_state: &str,
+) -> (String, i32) {
     let out = format!(
-        "{{\"schema\":\"motectl/v1\",\"command\":{},\"status\":\"error\",\"data\":null,\"warnings\":[],\"error\":{{\"code\":{},\"message\":{},\"retryable\":{},\"write_state\":\"none\"}},\"exit_code\":{}}}\n",
+        "{{\"schema\":\"motectl/v1\",\"command\":{},\"status\":\"error\",\"data\":null,\"warnings\":[],\"error\":{{\"code\":{},\"message\":{},\"retryable\":{},\"write_state\":{}}},\"exit_code\":{}}}\n",
         json_escape(command),
         json_escape(code),
         json_escape(message),
         retryable,
+        json_escape(write_state),
         exit_code
     );
     (out, exit_code)
+}
+
+fn v1_error(command: &str, code: &str, message: &str, exit_code: i32, retryable: bool) -> (String, i32) {
+    v1_error_with_state(command, code, message, exit_code, retryable, "none")
 }
 
 fn v1_ok(command: &str, data: &str) -> (String, i32) {
@@ -1478,6 +1490,70 @@ fn app_list_json(apps: &[App]) -> String {
     format!(
         "{{\"items\":[{}]}}",
         apps.iter().map(app_json).collect::<Vec<_>>().join(",")
+    )
+}
+
+fn run_v1_external(
+    command: &str,
+    env_key: &str,
+    default_program: &str,
+    args: &[&str],
+    mutating: bool,
+) -> (String, i32) {
+    let program = std::env::var_os(env_key)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default_program));
+    let mut child_args = args.to_vec();
+    child_args.push("--json");
+    let output = match Command::new(&program)
+        .args(&child_args)
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => {
+            return v1_error(
+                command,
+                "BACKEND_ERROR",
+                &format!("无法运行 {default_program}（{}）：{err}", program.display()),
+                7,
+                true,
+            )
+        }
+    };
+    let code = output.status.code().unwrap_or(1);
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if output.status.success() {
+        let data = if stdout.is_empty() {
+            "null".to_string()
+        } else if (stdout.starts_with('{') && stdout.ends_with('}'))
+            || (stdout.starts_with('[') && stdout.ends_with(']'))
+        {
+            stdout
+        } else {
+            json_escape(&stdout)
+        };
+        return v1_ok(command, &data);
+    }
+    let message = if stderr.is_empty() {
+        format!("{default_program} 失败（退出码 {code}）")
+    } else {
+        stderr.lines().next().unwrap_or("").to_string()
+    };
+    let (error_code, exit_code, retryable) = match code {
+        126 | 127 => ("AUTHORIZATION_REQUIRED", 6, false),
+        2 => ("INVALID_ARGUMENT", 2, false),
+        _ => ("OWNER_FAILED", 7, true),
+    };
+    let write_state = if mutating { "unknown" } else { "none" };
+    v1_error_with_state(
+        command,
+        error_code,
+        &message,
+        exit_code,
+        retryable,
+        write_state,
     )
 }
 
@@ -1697,27 +1773,34 @@ fn run_v1(args: &[&str], c: &Catalog) -> (String, i32) {
                 v1_partial("doctor", &data, &warnings, 4)
             }
         }
-        ["config", ..] => v1_error(
-            "config",
-            "UNSUPPORTED",
-            "config 子命令尚未接入 --format=json-v1",
-            2,
-            false,
-        ),
-        ["session", ..] => v1_error(
-            "session",
-            "UNSUPPORTED",
-            "session 子命令尚未接入 --format=json-v1",
-            2,
-            false,
-        ),
-        ["recover", ..] => v1_error(
-            "recover",
-            "UNSUPPORTED",
-            "recover 尚未接入 --format=json-v1",
-            2,
-            false,
-        ),
+        ["config", rest @ ..] => {
+            let sub = rest.first().copied().unwrap_or("");
+            let mutating = matches!(sub, "set" | "unset") && !rest.contains(&"--dry-run");
+            run_v1_external("config", "MOTE_CONFIG_BIN", "mote-config", rest, mutating)
+        }
+        ["session", rest @ ..] => {
+            let sub = rest.first().copied().unwrap_or("");
+            let mutating = matches!(sub, "apply" | "recover") && !rest.contains(&"--dry-run");
+            run_v1_external(
+                "session",
+                "MOTE_SESSION_CONTROL_BIN",
+                "mote-session-control",
+                rest,
+                mutating,
+            )
+        }
+        ["recover", rest @ ..] => {
+            let mut child_args = Vec::with_capacity(rest.len() + 1);
+            child_args.push("recover");
+            child_args.extend_from_slice(rest);
+            run_v1_external(
+                "recover",
+                "MOTE_SESSION_CONTROL_BIN",
+                "mote-session-control",
+                &child_args,
+                !rest.contains(&"--dry-run"),
+            )
+        }
         ["status"] => {
             let (fields, db_ok) = status_snapshot(c);
             let data = format!(
