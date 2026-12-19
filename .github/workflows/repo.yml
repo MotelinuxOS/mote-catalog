@@ -25,17 +25,44 @@ jobs:
     steps:
       - name: Prepare disposable Arch environment
         run: |
-          pacman -Syu --noconfirm --needed base-devel git rust gnupg libarchive librsvg hicolor-icon-theme
+          pacman -Syu --noconfirm --needed base-devel git python rust gnupg libarchive librsvg hicolor-icon-theme
           useradd -m builder
+      - name: Require approved Desktop candidate
+        env:
+          DESKTOP_SHA: ${{ vars.MOTE_DESKTOP_SHA }}
+        run: |
+          printf '%s' "$DESKTOP_SHA" | grep -Ex '[0-9a-f]{40}' >/dev/null
+          test "${#DESKTOP_SHA}" = 40
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          path: mote-catalog
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: ${{ github.repository_owner }}/mote-desktop
-          path: mote-desktop-src
+          path: mote-desktop
+          ref: ${{ vars.MOTE_DESKTOP_SHA }}
           token: ${{ secrets.MOTE_DESKTOP_READ_TOKEN || github.token }}
           persist-credentials: false
+      - name: Verify release pair before accessing signing key
+        env:
+          DESKTOP_SHA: ${{ vars.MOTE_DESKTOP_SHA }}
+        run: |
+          set -eu
+          for repo in mote-desktop mote-catalog; do
+            git config --system --add safe.directory "$PWD/$repo"
+          done
+          test "$(git -C mote-desktop rev-parse HEAD)" = "$DESKTOP_SHA"
+          test "$(git -C mote-catalog rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git -C mote-desktop status --porcelain)"
+          mote-desktop/scripts/mote-lock resolve mote-catalog --catalog-ci
+          mote-desktop/scripts/mote-lock verify --frozen --json --candidate > candidate.json
+          cat candidate.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-repo-inputs
+          path: candidate.json
+          if-no-files-found: error
       - name: Import signing key and stage source
         env:
           MOTE_GPG_PRIVATE_KEY: ${{ secrets.MOTE_GPG_PRIVATE_KEY }}
@@ -47,9 +74,9 @@ jobs:
           key_id=$(runuser -u builder -- env HOME=/home/builder gpg --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')
           [ -n "$key_id" ] || { echo "no secret key found after import" >&2; exit 1; }
           echo "MOTE_SIGN_KEY=$key_id" >> "$GITHUB_ENV"
-          tar --exclude=.git --exclude=target --exclude='*/target' --exclude=software/target -cf - . \
+          tar -C mote-catalog --exclude=.git --exclude=target --exclude='*/target' --exclude=software/target -cf - . \
             | runuser -u builder -- tar -xf - -C /home/builder/work/mote-catalog
-          tar -C mote-desktop-src --exclude=.git --exclude=target --exclude='*/target' -cf - . \
+          tar -C mote-desktop --exclude=.git --exclude=target --exclude='*/target' -cf - . \
             | runuser -u builder -- tar -xf - -C /home/builder/work/mote-desktop
       - name: Build, sign, verify and stage static repository
         run: |

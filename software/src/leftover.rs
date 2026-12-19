@@ -90,9 +90,9 @@ fn pacman_bin() -> PathBuf {
 
 fn valid_package_name(package: &str) -> bool {
     !package.trim().is_empty()
-        && package
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'+' | b'.'))
+        && package.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'+' | b'.')
+        })
 }
 
 /// Derive keyword sources from `pacman -Ql` output: binary basenames under `/usr/bin/`
@@ -231,8 +231,13 @@ pub fn home_roots(home: &Path) -> Vec<PathBuf> {
 fn scan_root(root: &Path, identity: &PackageIdentity, out: &mut Vec<Candidate>) -> io::Result<()> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => {
-            return Ok(())
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(());
         }
         Err(error) => return Err(error),
     };
@@ -243,18 +248,28 @@ fn scan_root(root: &Path, identity: &PackageIdentity, out: &mut Vec<Candidate>) 
             continue;
         }
         let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
         if meta.file_type().is_symlink() {
             continue;
         }
         if let Some((confidence, reason)) = match_confidence(name, identity) {
-            out.push(Candidate { path, confidence, reason });
+            out.push(Candidate {
+                path,
+                confidence,
+                reason,
+            });
         }
     }
     Ok(())
 }
 
-fn scan_top_level_dotdirs(home: &Path, identity: &PackageIdentity, out: &mut Vec<Candidate>) -> io::Result<()> {
+fn scan_top_level_dotdirs(
+    home: &Path,
+    identity: &PackageIdentity,
+    out: &mut Vec<Candidate>,
+) -> io::Result<()> {
     let entries = match fs::read_dir(home) {
         Ok(entries) => entries,
         Err(error) if matches!(error.kind(), io::ErrorKind::NotFound) => return Ok(()),
@@ -267,19 +282,29 @@ fn scan_top_level_dotdirs(home: &Path, identity: &PackageIdentity, out: &mut Vec
             continue;
         }
         let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
         if meta.file_type().is_symlink() {
             continue;
         }
         if let Some((confidence, reason)) = match_confidence(name, identity) {
-            out.push(Candidate { path, confidence, reason });
+            out.push(Candidate {
+                path,
+                confidence,
+                reason,
+            });
         }
     }
     Ok(())
 }
 
 /// Scan known user directories (direct children only, no recursion, no symlink following).
-pub fn scan_with(home: &Path, roots: &[PathBuf], identity: &PackageIdentity) -> io::Result<Vec<Candidate>> {
+pub fn scan_with(
+    home: &Path,
+    roots: &[PathBuf],
+    identity: &PackageIdentity,
+) -> io::Result<Vec<Candidate>> {
     let mut out = Vec::new();
     for root in roots {
         scan_root(root, identity, &mut out)?;
@@ -316,7 +341,13 @@ fn safe_components(home: &Path, path: &Path) -> Result<(), String> {
     if relative.as_os_str().is_empty() {
         return Err("不能选择家目录本身".into());
     }
-    for protected in [".config", ".cache", ".local", ".local/share", ".local/state"] {
+    for protected in [
+        ".config",
+        ".cache",
+        ".local",
+        ".local/share",
+        ".local/state",
+    ] {
         if path == home.join(protected) {
             return Err(format!("不能选择目录根：~/{protected}"));
         }
@@ -399,7 +430,8 @@ mod tests {
 
     fn fixture(tag: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("mote-leftover-{tag}-{}-{n}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("mote-leftover-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -447,7 +479,10 @@ demo-app-git /etc/demo-app.conf\n";
         ] {
             assert!(kws.contains(&expected.into()), "missing keyword {expected}");
         }
-        assert!(!kws.iter().any(|k| k.contains("readme") || k.contains("etc")));
+        assert!(
+            !kws.iter()
+                .any(|k| k.contains("readme") || k.contains("etc"))
+        );
     }
 
     #[test]
@@ -465,7 +500,11 @@ demo-app-git /etc/demo-app.conf\n";
         // Denylisted and symlinked entries must never be returned.
         fs::create_dir_all(home.join(".config/.ssh")).unwrap();
         fs::create_dir_all(home.join(".config/other")).unwrap();
-        symlink(home.join(".config/demo-app"), home.join(".config/demo-app-link")).unwrap();
+        symlink(
+            home.join(".config/demo-app"),
+            home.join(".config/demo-app-link"),
+        )
+        .unwrap();
         let identity = PackageIdentity {
             package: ".ssh".into(),
             ..Default::default()

@@ -30,12 +30,12 @@ tests/check.sh                       本地/CI 校验入口
 
 `mote-catalog` 库提供 `search`、`recommended_ids`、`plan`、`plan_many`、`validate_selection`。`pending = true` 的条目（当前 `vykar`）在任何入口都强制拒绝。
 
-**Mote-destop 安装器**（`components/mote-installer`）通过路径依赖 `../../../mote-catalog` 使用同一数据源：
+**mote-desktop 安装器**（`components/mote-installer`）通过路径依赖 `../../../mote-catalog` 使用同一数据源：
 
 - 步骤 2 改为“软件选择”：搜索、分类过滤、复选框自由选择、恢复推荐、待验证禁用；选择写入不可变 `InstallPlan.software`（方案版本 2），只保存 Catalog ID，不保存任意包名/命令。
 - `InstallPlan::validate` 重新调用 `Catalog::bundled().validate_selection`：拒绝未知 ID、重复、`pending` 与超过 64 项；执行器再次从内置 Catalog 解析为 `source/package` 目标。
 - 执行器 `package_list` 将解析结果并入 `pacstrap` 目标（与基础 Mote 桌面包去重）；`pacman -Sp` 预检与 `pacstrap` 均由原生 `pacman` 解析官方仓库/Mote 本地仓库。目标系统保持官方 `core`/`extra`，不写回临时仓库。
-- Mote-destop 的 `scripts/build-packages.sh` 会同时构包 `mote-catalog/packages/mote-software`，`mote-desktop` 依赖 `mote-software`，因此 Live 与已安装系统默认带上软件中心；Mote-destop CI 以 `${{ github.repository_owner }}/mote-catalog` 检出并链接为同级目录。
+- mote-desktop 的 `scripts/build-packages.sh` 会同时构包 `mote-catalog/packages/mote-software`，`mote-desktop` 依赖 `mote-software`，因此 Live 与已安装系统默认带上软件中心；mote-desktop CI 以 `${{ github.repository_owner }}/mote-catalog` 检出并链接为同级目录。
 
 `motectl` 预览命令：
 
@@ -69,7 +69,7 @@ motectl local fetch-github <owner/repo> [--ref <branch|tag>] [--json]   # 只读
 motectl local check-updates [--json]                # 只读对比 AUR/GitHub 最新 PKGBUILD 与清单/已装版本
 ```
 
-清单 `version = 1`，条目字段：`id`、`name`、`description`、`source`（`aur`/`github`/`local`）、`upstream`（`owner/repo`）、`pkgbase`、`pkgbuild_sha256`、`artifact_sha256`、`installed_version`、`status`（`review`/`built`/`installed`/`update`/`rebuild`）、`checked_at`；未知字段拒绝。`local record/remove` 显式写清单（原子写、`.bak`、0600）；`record` 额外保存 `$XDG_CONFIG_HOME/mote/local-review/<id>/PKGBUILD` 审阅快照，`diff` 对比该快照，`remove` 一并清理。`local build` 要求普通用户 + `--reviewed` + `bwrap`（`bubblewrap` 可选安装，不进基线依赖），在独立工作目录用 bwrap 只读挂载 `/`、绑定工作目录运行 `makepkg`；`--offline` 追加 `--unshare-net`；只产出包与哈希，不安装、不调用 pacman、不写清单。`local install` 校验唯一产物的 SHA-256 与清单一致、拒绝与官方/[mote] 包同名覆盖、先 `pacman -U --print` 预览；实际安装通过 `pkexec --disable-internal-agent /usr/bin/pacman -U --noconfirm`，成功后清单记录 `installed` 与版本；当前只支持单产物包、本地包无签名，尚未在 GUI 暴露。`local fetch-aur/fetch-github` 只做 `git clone --depth 1` / `fetch` 到 `$XDG_CACHE_HOME/mote/local-sources/`，校验名称/ref、拒绝符号链接，返回 commit、PKGBUILD 路径与只读 review 结果；不执行 PKGBUILD、不下载 release 资产、不写清单；GitHub 仓库无 PKGBUILD 时返回 `pkgbuild: null`。`local check-updates` 只读重拉 `aur`/`github` 条目的最新 PKGBUILD，比较 `pkgbuild_sha256` 与 `pkgver-pkgrel`/`installed_version`，输出 `pkgbuild_changed`/`version_changed` 而不修改清单、不构建、不安装；`local` 来源标注无远程检查；远程检查失败时输出保留但退出码非零。边界与后续门禁见 [ADR 0007](../Mote-destop/docs/decisions/0007-local-build-sources.md)（仓库同级时）。
+清单 `version = 1`，条目字段：`id`、`name`、`description`、`source`（`aur`/`github`/`local`）、`upstream`（`owner/repo`）、`pkgbase`、`pkgbuild_sha256`、`artifact_sha256`、`installed_version`、`status`（`review`/`built`/`installed`/`update`/`rebuild`）、`checked_at`；未知字段拒绝。`local record/remove` 显式写清单（原子写、`.bak`、0600）；`record` 额外保存 `$XDG_CONFIG_HOME/mote/local-review/<id>/PKGBUILD` 审阅快照，`diff` 对比该快照，`remove` 一并清理。`local build` 要求普通用户 + `--reviewed` + `bwrap`（`bubblewrap` 可选安装，不进基线依赖），在独立工作目录用 bwrap 只读挂载 `/`、绑定工作目录运行 `makepkg`；`--offline` 追加 `--unshare-net`；只产出包与哈希，不安装、不调用 pacman、不写清单。`local install` 校验唯一产物的 SHA-256 与清单一致、拒绝与官方/[mote] 包同名覆盖、先 `pacman -U --print` 预览；实际安装通过 `pkexec --disable-internal-agent /usr/bin/pacman -U --noconfirm`，成功后清单记录 `installed` 与版本；当前只支持单产物包、本地包无签名，尚未在 GUI 暴露。`local fetch-aur/fetch-github` 只做 `git clone --depth 1` / `fetch` 到 `$XDG_CACHE_HOME/mote/local-sources/`，校验名称/ref、拒绝符号链接，返回 commit、PKGBUILD 路径与只读 review 结果；不执行 PKGBUILD、不下载 release 资产、不写清单；GitHub 仓库无 PKGBUILD 时返回 `pkgbuild: null`。`local check-updates` 只读重拉 `aur`/`github` 条目的最新 PKGBUILD，比较 `pkgbuild_sha256` 与 `pkgver-pkgrel`/`installed_version`，输出 `pkgbuild_changed`/`version_changed` 而不修改清单、不构建、不安装；`local` 来源标注无远程检查；远程检查失败时输出保留但退出码非零。边界与后续门禁见 [ADR 0007](../mote-desktop/docs/decisions/0007-local-build-sources.md)（仓库同级时）。
 
 ## 2. Mote Software · 软件中心
 
@@ -90,17 +90,19 @@ motectl local check-updates [--json]                # 只读对比 AUR/GitHub �
 | 工作流 | 触发 | 行为 |
 | --- | --- | --- |
 | `ci.yml` | push main / PR / 手动 | Arch 容器内以非特权 `builder` 运行两套 `cargo test --locked`、脚本语法/配置检查、未签名构包、`verify-repo.sh --unsigned`、`stage-pages.sh`，上传未签名产物 |
-| `repo.yml` | `v*` tag / main 手动 | `release` 受保护环境：从 `MOTE_GPG_PRIVATE_KEY` 导入临时 keyring，检出 sibling `mote-destop`，构建并 `makepkg --sign`/`repo-add --sign` 全部 Mote 包（含 `mote-destop` 的 branding/session/desktop/settings/software 等），校验所有签名，暂存无符号链接的 Pages 目录，由官方 `actions/deploy-pages` 发布到 GitHub Pages，并导出 `mote-keyring.asc`；在 job summary 输出 `Server = <page_url>/x86_64` |
+| `repo.yml` | `v*` tag / main 手动 | `release` 受保护环境：从 `MOTE_GPG_PRIVATE_KEY` 导入临时 keyring，检出 sibling `mote-desktop`，构建并 `makepkg --sign`/`repo-add --sign` 全部 Mote 包（含 `mote-desktop` 的 branding/session/desktop/settings/software 等），校验所有签名，暂存无符号链接的 Pages 目录，由官方 `actions/deploy-pages` 发布到 GitHub Pages，并导出 `mote-keyring.asc`；在 job summary 输出 `Server = <page_url>/x86_64` |
 | `upstream.yml` | 每日定时 / 手动 | 读取 `upstream.toml`，通过 GitHub API 查询上游最新 release，比较 `packages/<pkg>/PKGBUILD` 的 `pkgver` 或配置版本；创建/更新/关闭 `[upstream] <id> 上游更新` issue |
 
 工作流事实依据（2026-12-18 查阅官方 README）：`actions/deploy-pages@v4` 输出 `page_url`，部署 job 需 `pages: write` 与 `id-token: write` 并绑定 `github-pages` environment；`actions/upload-pages-artifact@v3` 要求上传目录不含符号链接或硬链接；`actions/upload-artifact@v4` 会丢失可执行位，因此发布阶段用目录内容传输，Pages 只承载只读仓库文件。
 
+**每个发布候选**：先推送 Catalog 提交 C，再由 Desktop 提交 D 的 mote.lock 锁住 C。审核 D 后在 release 环境设置变量 `MOTE_DESKTOP_SHA`（完整 40 位小写提交），从 C 发起发布。签名前冻结校验失败则停止，不回退默认分支。核对 signed-repo-inputs 与 ISO 的 candidate_id，见[候选维护流程](../mote-desktop/docs/mote-lock.md)。
+
 **仓库维护者一次性设置**
 
 1. 仓库 Settings → Pages → Source 选择 **GitHub Actions**。
-2. Settings → Environments 创建 `release` 并配置 required reviewers；只在该环境设置 `MOTE_GPG_PRIVATE_KEY` secret（专用无口令签名子密钥；私钥只存受保护环境 secret，不入库/镜像/日志）。若使用带口令密钥，需要在构包前额外配置 gpg-agent，当前工作流未附带该配置。若 `mote-destop` 仍为私有仓库，还需提供只读权限的 `MOTE_DESTTOP_READ_TOKEN` secret 供工作流检出 sibling；公开后可回退到默认 token。
+2. Settings → Environments 创建 `release` 并配置 required reviewers；只在该环境设置 `MOTE_GPG_PRIVATE_KEY` secret（专用无口令签名子密钥；私钥只存受保护环境 secret，不入库/镜像/日志）。若使用带口令密钥，需要在构包前额外配置 gpg-agent，当前工作流未附带该配置。若 `mote-desktop` 仍为私有仓库，还需提供只读权限的 `MOTE_DESKTOP_READ_TOKEN` secret 供工作流检出 sibling；公开后可回退到默认 token。
 3. 公钥通过后续 `mote-keyring` 包分发，并在 pacman `SigLevel = Required DatabaseOptional` 下验证；不要使用 `SigLevel = Never`。
-4. 生成静态仓库 URL 后，由安装/仓库配置阶段决定何时在目标系统加入 `[mote]`（当前安装器默认只写官方仓库；设置 GitHub 变量 `MOTE_REPO_URL` 后，预览镜像构建会把它注入目标配置，见 `Mote-destop/docs/system/first-experience.md`）。
+4. 生成静态仓库 URL 后，由安装/仓库配置阶段决定何时在目标系统加入 `[mote]`（当前安装器默认只写官方仓库；设置 GitHub 变量 `MOTE_REPO_URL` 后，预览镜像构建会把它注入目标配置，见 `mote-desktop/docs/system/first-experience.md`）。
 
 **上游检测的安全边界**：`upstream.yml` 只创建/更新 issue，不下载上游二进制、不自动写 PKGBUILD、不自动签名。上游发布标签、资产名、许可证与 SHA256 必须人工核对后进入 `packages/<name>/PKGBUILD`；提交并打 tag 后才走 `repo.yml` 的构包、测试、签名与发布。当前 `upstream.toml` 跟踪 `borgbase/vykar`（其 `catalog.toml` 条目仍为 `pending`，直到完成核实、打包、签名与审核）。
 
@@ -115,8 +117,8 @@ python3 scripts/check-upstreams.py --check-config
 python3 scripts/check-upstreams.py --dry-run   # 需要访问 GitHub API，不创建 issue
 ```
 
-**已在本机验证**：Rust 库 4 测试、软件中心 4 测试（1 个手动快照忽略）、`tests/check.sh`、上游 `--check-config` 与 `--dry-run`（读到 vykar 最新 `v0.31.0`）、构包目录布局的离线 `cargo check --locked`。**未验证**：GitHub Actions 未在真实仓库运行；`makepkg`/`repo-add`/GPG 签名与 Pages 发布需在 Arch 测试机或 GitHub 上执行后再视为通过。Mote-destop 安装器已通过含 Catalog 依赖的 29+5 测试与静态检查。
+**已在本机验证**：Rust 库 4 测试、软件中心 4 测试（1 个手动快照忽略）、`tests/check.sh`、上游 `--check-config` 与 `--dry-run`（读到 vykar 最新 `v0.31.0`）、构包目录布局的离线 `cargo check --locked`。**未验证**：GitHub Actions 未在真实仓库运行；`makepkg`/`repo-add`/GPG 签名与 Pages 发布需在 Arch 测试机或 GitHub 上执行后再视为通过。mote-desktop 安装器已通过含 Catalog 依赖的 29+5 测试与静态检查。
 
 ## 授权范围
 
-本仓库新开发并由项目方持有相应权利的 Mote 原创部分采用 [Mote 自研内容许可 1.0](MOTE-LICENSE.txt)：**源码可见（source available），不是 OSI 认证的开源许可**；企业内部部署免费，商业预装、销售、付费分发须另行授权。第三方依赖与既有组件保留各自许可与声明：CPUI 为 Apache-2.0，Rust crates 以 Cargo.lock/元数据为准，Arch 官方包与 AUR/GitHub 来源不由本仓库重新授权。不得把 Mote 许可的附加限制施加到 GPL/Apache/MIT 等第三方代码上；发布前须按文件核对授权、NOTICE 与源码义务。边界与发布清单见 [LICENSE-SCOPE.md](LICENSE-SCOPE.md)。
+本仓库新开发并由项目方持有相应权利的 Mote 原创部分采用 [Mote 自研内容许可 1.0](MOTE-LICENSE.txt)。企业内部部署免费；商业预装、销售、付费分发须另行授权。第三方依赖（如 CPUI、Rust crate）与既有组件保留各自许可与声明；发布前须按文件核对授权与依赖兼容性。
