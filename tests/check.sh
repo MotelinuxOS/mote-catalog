@@ -7,17 +7,13 @@ fail() { echo "catalog-checks: FAIL: $*" >&2; exit 1; }
 command -v cargo >/dev/null || fail "cargo not found"
 [ -f MOTE-LICENSE.txt ] || fail "missing MOTE-LICENSE.txt"
 [ -f packages/mote-software/MOTE-LICENSE.txt ] || fail "missing software package license"
-[ -f packages/mote-motectl/MOTE-LICENSE.txt ] || fail "missing motectl package license"
-cmp -s MOTE-LICENSE.txt packages/mote-motectl/MOTE-LICENSE.txt || fail "motectl license copy differs"
-grep -Fxq "license=('MIT')" packages/mote-motectl/PKGBUILD || fail "motectl PKGBUILD license field missing"
-[ -f packages/mote-motectl/PKGBUILD ] || fail "missing motectl PKGBUILD"
 cmp -s MOTE-LICENSE.txt packages/mote-software/MOTE-LICENSE.txt || fail "Mote license copies differ"
-grep -Fxq "license=('MIT')" packages/mote-software/PKGBUILD || fail "software PKGBUILD license field missing"
+grep -q "LicenseRef-Mote-1.0" packages/mote-software/PKGBUILD || fail "software PKGBUILD license field missing"
 cargo test --locked
 (cd software && cargo test --locked)
 
 bash -n scripts/build-packages.sh scripts/verify-repo.sh scripts/stage-pages.sh \
-    packages/mote-software/PKGBUILD tests/check.sh
+    packages/mote-software/PKGBUILD packages/mote-motectl/PKGBUILD tests/check.sh
 python3 -m py_compile scripts/check-upstreams.py
 python3 scripts/check-upstreams.py --check-config
 
