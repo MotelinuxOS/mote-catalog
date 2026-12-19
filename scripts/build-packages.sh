@@ -41,10 +41,15 @@ for pkgdir in "$ROOT"/packages/*/; do
         mote-software)
             mkdir -p "$work/catalog/software"
             cp "$pkgdir/MOTE-LICENSE.txt" "$work/catalog/"
-            cp -a "$ROOT/Cargo.toml" "$ROOT/catalog.toml" "$ROOT/src" "$work/catalog/"
+            cp -a "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" "$ROOT/catalog.toml" "$ROOT/src" "$work/catalog/"
             cp -a "$ROOT/software/Cargo.toml" "$ROOT/software/Cargo.lock" \
                 "$ROOT/software/src" "$ROOT/software/assets" \
                 "$ROOT/software/mote-software.desktop" "$work/catalog/software/"
+            ;;
+        mote-motectl)
+            mkdir -p "$work/catalog"
+            cp "$pkgdir/MOTE-LICENSE.txt" "$work/catalog/"
+            cp -a "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" "$ROOT/catalog.toml" "$ROOT/src" "$work/catalog/"
             ;;
         *)
             cp -a "$pkgdir/." "$work/"

@@ -1,6 +1,6 @@
 # motectl · 统一命令行与终端输出设计 v1
 
-状态：v1 第一批已落地（2026-12-19）：TTY 下默认 Mote Grid 展示 `search`/`providers list`/`info`/`plan`/`preview`，支持 `--plain`、`--color=auto|never|always`、`--ascii`；非 TTY/管道、`--json` 和旧退出码保持兼容。第二批已落地：`--format=json-v1`（目录查询命令的单一信封、状态/错误对象、v1 退出码；`plan` 只解析目标不调用预览；`local` 暂返回 `UNSUPPORTED`）与分组 `--help`/`--version`。`install`/`remove`/`update`/`history`/`doctor`/`drivers` 等新命令与独立 `motectl` 包尚未实现。以下终端、版本、容量、事务及错误均为示例，不是当前系统的查询结果。目标：人在终端直接得到清楚、美观的结果；程序显式选择稳定数据；同一操作只有一套业务实现。
+状态：v1 第一批已落地（2026-12-19）：TTY 下默认 Mote Grid 展示 `search`/`providers list`/`info`/`plan`/`preview`，支持 `--plain`、`--color=auto|never|always`、`--ascii`；非 TTY/管道、`--json` 和旧退出码保持兼容。第二批已落地：`--format=json-v1`（目录查询命令的单一信封、状态/错误对象、v1 退出码；`plan` 只解析目标不调用预览；`local` 暂返回 `UNSUPPORTED`）与分组 `--help`/`--version`。第三批已落地：`config`/`session`/`recover` 委托现有 `mote-config`/`mote-session-control`，`doctor` 做只读包数据库/目录/工具可用性检查（TTY 网格、管道文本、`--json`、`--format=json-v1`）。第四批已落地：`drivers check` 委托只读 `mote-hw-diag`；`history [--limit N]` 只读解析 pacman 日志（TTY/管道/`--json`/`--format=json-v1`）。第五批已落地：`install`/`remove --preview` 只读预览、实际变更仅允许交互 TTY 并委托 pkexec/pacman（JSON/json-v1/管道拒绝写入）；`remove` 不自动移除孤包；`update --preview` 只读显示本地 `pacman -Qu` 升级，完整升级仍走 `pacman -Syu`。第六批已落地：`status`（包数据库/目录/工具只读摘要）与 `performance`（只读 `/proc` 内存与负载快照，明确非性能预算成绩；缺失 `measure-session` 标 `partial`）。第七批已落地：独立 `mote-motectl` 包、meta 依赖、目标包与 ISO 构包接入。以下终端、版本、容量、事务及错误均为示例，不是当前系统的查询结果。目标：人在终端直接得到清楚、美观的结果；程序显式选择稳定数据；同一操作只有一套业务实现。
 
 ## 1. 入口与边界
 
@@ -15,7 +15,7 @@
 | doctor、status、drivers、performance | 拟新增，先只读 | 调用相应能力所有者，明确未检测和受限原因 |
 | config、session、recover | 拟新增 | 对接已有配置与会话工具；原入口继续可用 |
 
-现有实现见 [src/main.rs](../src/main.rs) 与 [CLI 测试](../tests/cli.rs)。当前 [PKGBUILD](../packages/mote-software/PKGBUILD) 只安装 GUI；能用 cargo run 不等于系统已有 /usr/bin/motectl。后续优先评估独立 motectl 包，使无 GUI 用户不必安装整个软件中心；明确唯一文件所有者、meta 依赖与旧机升级路径后再发布。
+现有实现见 [src/main.rs](../src/main.rs) 与 [CLI 测试](../tests/cli.rs)。独立 [mote-motectl PKGBUILD](../packages/mote-motectl/PKGBUILD) 安装唯一所有者 `/usr/bin/motectl`；`mote-software` 仍只安装 GUI。`mote-desktop` meta 依赖 `mote-motectl` 且目标包清单包含它，旧安装通过正常 `pacman -Syu` 升级 meta 即可获得 CLI，不要求图形会话或后台常驻。
 
 ## 2. 默认就是好看的终端，不要求加参数
 

@@ -1,0 +1,30 @@
+pkgname=mote-motectl
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Mote Catalog command-line interface (motectl)"
+arch=('x86_64')
+url="https://github.com/MotelinuxOS/mote-catalog"
+license=('MIT')
+options=('!lto')
+depends=('glibc' 'gcc-libs' 'pacman')
+optdepends=(
+    'polkit: 管理员授权的包事务'
+    'git: local fetch-aur/fetch-github'
+    'diffutils: local diff'
+    'bubblewrap: local build 隔离'
+    'mote-settings: motectl config 委托'
+    'mote-session: motectl session/recover 与 mote-hw-diag 委托'
+)
+makedepends=('rust')
+source=()
+sha256sums=()
+
+build() {
+    cd "$startdir/catalog"
+    cargo build --release --locked
+}
+
+package() {
+    install -Dm644 "$startdir/catalog/MOTE-LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/MOTE-LICENSE.txt"
+    install -Dm755 "$startdir/catalog/target/release/motectl" "$pkgdir/usr/bin/motectl"
+}

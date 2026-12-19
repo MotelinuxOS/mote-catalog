@@ -906,3 +906,424 @@ fn help_and_version_are_grouped_and_independent() {
         .unwrap()
         .starts_with("motectl "));
 }
+
+#[test]
+fn delegated_config_session_and_recover() {
+    let root = temp_root("delegated");
+    let marker = root.join("seen");
+    let fake = root.join("owner");
+    write_script(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$DELEGATED_LOG\"\ntouch \"$DELEGATED_SEEN\"\nif [ \"$1\" = \"fail\" ]; then exit 3; fi\nprintf 'delegated-ok\\n'\n",
+    );
+    let log = root.join("args.log");
+    let run = |args: &[&str], env_key: &str| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env(env_key, &fake)
+            .env("DELEGATED_LOG", &log)
+            .env("DELEGATED_SEEN", &marker)
+            .output()
+            .unwrap()
+    };
+
+    let config = run(&["config", "info", "--json"], "MOTE_CONFIG_BIN");
+    assert!(config.status.success());
+    assert!(String::from_utf8_lossy(&config.stdout).contains("delegated-ok"));
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.contains("info\n"));
+    assert!(text.contains("--json\n"));
+    assert!(marker.exists());
+    fs::remove_file(&log).unwrap();
+
+    let session = run(&["session", "status", "--json"], "MOTE_SESSION_CONTROL_BIN");
+    assert!(session.status.success());
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.contains("status\n"));
+    assert!(text.contains("--json\n"));
+    fs::remove_file(&log).unwrap();
+
+    let recover = run(&["recover", "--dry-run", "--json"], "MOTE_SESSION_CONTROL_BIN");
+    assert!(recover.status.success());
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.contains("recover\n"));
+    assert!(text.contains("--dry-run\n"));
+    assert!(text.contains("--json\n"));
+
+    let failed = run(&["config", "fail"], "MOTE_CONFIG_BIN");
+    assert_eq!(failed.status.code(), Some(3));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn doctor_is_read_only_and_reports_untested_tools() {
+    let root = temp_root("doctor");
+    let db = root.join("db");
+    fs::create_dir_all(&db).unwrap();
+    let tool = root.join("tool");
+    write_script(&tool, "#!/bin/sh\nexit 0\n");
+    let run = |args: &[&str], db_path: &PathBuf| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env("MOTE_PACMAN_DB", db_path)
+            .env("MOTE_CONFIG_BIN", &tool)
+            .env("MOTE_SESSION_CONTROL_BIN", root.join("missing-session-control"))
+            .env("MOTE_HW_DIAG_BIN", &tool)
+            .output()
+            .unwrap()
+    };
+
+    let plain = run(&["doctor"], &db);
+    assert!(plain.status.success());
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(text.contains("ok\t软件包数据库\t可读取"));
+    assert!(text.contains("ok\t配置 CLI\t"));
+    assert!(text.contains("untested\t会话控制\t"));
+    assert!(!text.contains('\x1b'));
+
+    let json = run(&["doctor", "--json"], &db);
+    assert!(json.status.success());
+    let text = String::from_utf8(json.stdout).unwrap();
+    assert!(text.contains("\"checks\":[{"));
+    assert!(text.contains("\"status\":\"ok\""));
+    assert!(text.contains("\"status\":\"untested\""));
+    assert!(text.contains("\"name\":\"Mote 目录\""));
+
+    let v1 = run(&["doctor", "--format=json-v1"], &db);
+    assert_eq!(v1.status.code(), Some(0));
+    assert!(v1.stderr.is_empty());
+    let text = String::from_utf8(v1.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"command\":\"doctor\""));
+    assert!(text.contains("\"status\":\"ok\""));
+    assert!(text.contains("\"exit_code\":0"));
+
+    let missing_db = root.join("missing-db");
+    let partial = run(&["doctor", "--format=json-v1"], &missing_db);
+    assert_eq!(partial.status.code(), Some(4));
+    assert!(partial.stderr.is_empty());
+    let text = String::from_utf8(partial.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"status\":\"partial\""));
+    assert!(text.contains("\"code\":\"CHECK_ISSUE\""));
+    assert!(text.contains("\"exit_code\":4"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn history_reads_pacman_log_and_protocol() {
+    let root = temp_root("history");
+    let log = root.join("pacman.log");
+    fs::write(
+        &log,
+        "[2026-12-19T04:00:00+0000] [ALPM] installed foo (1.0-1)\n\
+[2026-12-19T04:01:00+0000] [ALPM] upgraded foo (1.0-1 -> 1.1-1)\n\
+[2026-12-19T04:02:00+0000] [ALPM] removed bar (2.0-1)\n\
+[2026-12-19T04:03:00+0000] [ALPM-SCRIPTLET] ignored\n",
+    )
+    .unwrap();
+    let run = |args: &[&str], path: &PathBuf| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env("MOTE_PACMAN_LOG", path)
+            .output()
+            .unwrap()
+    };
+
+    let json = run(&["history", "--limit", "2", "--json"], &log);
+    assert!(json.status.success());
+    let text = String::from_utf8(json.stdout).unwrap();
+    assert!(text.contains("\"events\":["));
+    assert!(text.contains("\"action\":\"removed\""));
+    assert!(text.contains("\"name\":\"bar\""));
+    assert!(text.contains("\"action\":\"upgraded\""));
+    assert!(text.contains("\"detail\":\"1.0-1 -> 1.1-1\""));
+    assert!(!text.contains("\"installed\""));
+    assert!(!text.contains("SCRIPTLET"));
+
+    let plain = run(&["history", "--limit", "2"], &log);
+    assert!(plain.status.success());
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(text.lines().count() == 2);
+    assert!(text.contains("2026-12-19T04:02:00+0000\tremoved\tbar\t2.0-1"));
+    assert!(!text.contains('\x1b'));
+
+    let v1 = run(&["history", "--format=json-v1"], &log);
+    assert_eq!(v1.status.code(), Some(0));
+    assert!(v1.stderr.is_empty());
+    let text = String::from_utf8(v1.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"command\":\"history\""));
+    assert!(text.contains("\"status\":\"ok\""));
+    assert!(text.contains("\"exit_code\":0"));
+
+    let bad = run(&["history", "--limit", "0", "--format=json-v1"], &log);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stderr.is_empty());
+    let text = String::from_utf8(bad.stdout).unwrap();
+    assert!(text.contains("\"code\":\"INVALID_ARGUMENT\""));
+
+    let missing = run(&["history", "--json"], &root.join("missing.log"));
+    assert!(missing.status.success());
+    assert!(String::from_utf8(missing.stdout)
+        .unwrap()
+        .contains("\"events\":[]"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn drivers_check_delegates_to_hw_diag() {
+    let root = temp_root("drivers");
+    let log = root.join("args.log");
+    let fake = root.join("mote-hw-diag");
+    write_script(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$HW_LOG\"\nexit 0\n",
+    );
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env("MOTE_HW_DIAG_BIN", &fake)
+            .env("HW_LOG", &log)
+            .output()
+            .unwrap()
+    };
+    let check = run(&["drivers", "check", "--root", "/tmp/fake-root", "--wireless-test"]);
+    assert!(check.status.success());
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.contains("--root\n"));
+    assert!(text.contains("/tmp/fake-root\n"));
+    assert!(text.contains("--wireless-test\n"));
+
+    let json = run(&["drivers", "check", "--json"]);
+    assert!(!json.status.success());
+    assert!(String::from_utf8_lossy(&json.stderr).contains("不支持 --json"));
+
+    let v1 = run(&["drivers", "check", "--format=json-v1"]);
+    assert_eq!(v1.status.code(), Some(2));
+    assert!(v1.stderr.is_empty());
+    assert!(String::from_utf8(v1.stdout)
+        .unwrap()
+        .contains("\"code\":\"UNSUPPORTED\""));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn install_preview_and_interaction_guard() {
+    let fake = FakePacman::new("install-preview");
+    let preview = fake.run(&["install", "foot", "--preview", "--json"]);
+    assert!(preview.status.success());
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(text.contains("\"specs\":[\"extra/foot\"]"));
+    assert!(text.contains("\"preview\":{"));
+    assert!(text.contains("\"total_download_size\":1050624"));
+
+    let plain = fake.run(&["install", "foot", "--preview"]);
+    assert!(plain.status.success());
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(text.contains("extra/foot\t1.28.0-2\t1.00 MiB"));
+
+    let guard = fake.run(&["install", "foot"]);
+    assert!(!guard.status.success());
+    assert!(String::from_utf8_lossy(&guard.stderr).contains("交互终端"));
+
+    let v1_guard = fake.run(&["install", "foot", "--format=json-v1"]);
+    assert_eq!(v1_guard.status.code(), Some(6));
+    assert!(v1_guard.stderr.is_empty());
+    let text = String::from_utf8(v1_guard.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"code\":\"INTERACTION_REQUIRED\""));
+
+    let v1_preview = fake.run(&["install", "foot", "--preview", "--format=json-v1"]);
+    assert_eq!(v1_preview.status.code(), Some(0));
+    assert!(String::from_utf8(v1_preview.stdout)
+        .unwrap()
+        .contains("\"preview\":{"));
+}
+
+#[test]
+fn remove_preview_and_interaction_guard() {
+    let root = temp_root("remove-preview");
+    let pacman = root.join("pacman");
+    write_script(
+        &pacman,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$REMOVE_LOG\"\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--print\" ]; then printf 'foo\\t1.0-1\\nbar\\t2.0-1\\n'; exit 0; fi\ndone\nexit 2\n",
+    );
+    let log = root.join("args.log");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env("MOTE_PACMAN_BIN", &pacman)
+            .env("REMOVE_LOG", &log)
+            .output()
+            .unwrap()
+    };
+    let preview = run(&["remove", "foo", "--preview", "--json"]);
+    assert!(preview.status.success());
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(text.contains("\"targets\":[\"foo\"]"));
+    assert!(text.contains("\"packages\":[{\"repository\":\"local\",\"name\":\"foo\""));
+    assert!(text.contains("\"orphans\":[{\"name\":\"bar\""));
+    assert!(fs::read_to_string(&log).unwrap().contains("--recursive\n"));
+
+    let plain = run(&["remove", "foo", "--preview"]);
+    assert!(plain.status.success());
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(text.contains("foo\t1.0-1\n"));
+    assert!(text.contains("# orphan\tbar\t2.0-1\n"));
+
+    let guard = run(&["remove", "foo"]);
+    assert!(!guard.status.success());
+    assert!(String::from_utf8_lossy(&guard.stderr).contains("交互终端"));
+
+    let v1_guard = run(&["remove", "foo", "--format=json-v1"]);
+    assert_eq!(v1_guard.status.code(), Some(6));
+    assert!(v1_guard.stderr.is_empty());
+    assert!(String::from_utf8(v1_guard.stdout)
+        .unwrap()
+        .contains("\"code\":\"INTERACTION_REQUIRED\""));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn update_preview_is_read_only_and_local() {
+    let root = temp_root("update-preview");
+    let pacman = root.join("pacman");
+    write_script(
+        &pacman,
+        "#!/bin/sh\nif [ \"$1\" = \"-Qu\" ]; then\n  printf 'linux 7.0.1-1 -> 7.0.2-1\\nfoot 1.28.0-2 -> 1.28.1-1\\n'\n  exit 0\nfi\nexit 2\n",
+    );
+    let log = root.join("args.log");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_motectl"))
+            .args(args)
+            .env("MOTE_PACMAN_BIN", &pacman)
+            .env("UPDATE_LOG", &log)
+            .output()
+            .unwrap()
+    };
+    let preview = run(&["update", "--preview", "--json"]);
+    assert!(preview.status.success());
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(text.contains("\"upgrades\":[{"));
+    assert!(text.contains("\"name\":\"linux\""));
+    assert!(text.contains("\"new_version\":\"7.0.2-1\""));
+
+    let plain = run(&["update", "--preview"]);
+    assert!(plain.status.success());
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(text.contains("linux\t7.0.1-1\t7.0.2-1\n"));
+
+    let v1 = run(&["update", "--preview", "--format=json-v1"]);
+    assert_eq!(v1.status.code(), Some(0));
+    assert!(String::from_utf8(v1.stdout)
+        .unwrap()
+        .contains("\"command\":\"update\""));
+
+    let guard = run(&["update"]);
+    assert!(!guard.status.success());
+    assert!(String::from_utf8_lossy(&guard.stderr).contains("pacman -Syu"));
+
+    let v1_guard = run(&["update", "--format=json-v1"]);
+    assert_eq!(v1_guard.status.code(), Some(2));
+    assert!(String::from_utf8(v1_guard.stdout)
+        .unwrap()
+        .contains("\"code\":\"INVALID_ARGUMENT\""));
+    assert!(!log.exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn status_and_performance_are_read_only() {
+    let root = temp_root("status-performance");
+    let db = root.join("db");
+    fs::create_dir_all(db.join("foo")).unwrap();
+    fs::create_dir_all(db.join("bar")).unwrap();
+    fs::write(db.join("foo/desc"), "%NAME%\nfoo\n").unwrap();
+    fs::write(db.join("bar/desc"), "%NAME%\nbar\n").unwrap();
+    let proc_root = root.join("proc");
+    fs::create_dir_all(&proc_root).unwrap();
+    fs::write(
+        proc_root.join("meminfo"),
+        "MemTotal:       4194304 kB\nMemAvailable:   2097152 kB\n",
+    )
+    .unwrap();
+    fs::write(proc_root.join("loadavg"), "0.12 0.34 0.56 1/100 1234\n").unwrap();
+
+    let run = |args: &[&str], db_path: &PathBuf, tool: Option<&PathBuf>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_motectl"));
+        command
+            .args(args)
+            .env("MOTE_PACMAN_DB", db_path)
+            .env("MOTE_PROC_ROOT", &proc_root)
+            .env("MOTE_MEASURE_SESSION_BIN", root.join("missing-measure"));
+        if let Some(tool) = tool {
+            command.env("MOTE_MEASURE_SESSION_BIN", tool);
+        }
+        command.output().unwrap()
+    };
+
+    let status = run(&["status", "--json"], &db, None);
+    assert!(status.status.success());
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(text.contains("\"fields\":[{"));
+    assert!(text.contains("可读取 · 2 个本地包"));
+    assert!(text.contains("\"name\":\"Mote 目录\""));
+
+    let status_v1 = run(&["status", "--format=json-v1"], &db, None);
+    assert_eq!(status_v1.status.code(), Some(0));
+    assert!(status_v1.stderr.is_empty());
+    let text = String::from_utf8(status_v1.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("\"command\":\"status\""));
+    assert!(text.contains("\"status\":\"ok\""));
+    assert!(text.contains("\"package_db_readable\":true"));
+
+    let missing_status = run(&["status", "--format=json-v1"], &root.join("missing-db"), None);
+    assert_eq!(missing_status.status.code(), Some(4));
+    let text = String::from_utf8(missing_status.stdout).unwrap();
+    assert!(text.contains("\"status\":\"partial\""));
+    assert!(text.contains("DATABASE_UNAVAILABLE"));
+
+    let performance = run(&["performance", "--json"], &db, None);
+    assert!(performance.status.success());
+    let text = String::from_utf8(performance.stdout).unwrap();
+    assert!(text.contains("\"memory_total_bytes\":4294967296"));
+    assert!(text.contains("\"memory_available_bytes\":2147483648"));
+    assert!(text.contains("\"load_1m\":0.12"));
+    assert!(text.contains("\"measure_session\":false"));
+
+    let plain = run(&["performance"], &db, None);
+    assert!(plain.status.success());
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(text.contains("内存总量\t4.00 GiB"));
+    assert!(text.contains("# warning\t基础只读快照"));
+    assert!(!text.contains('\x1b'));
+
+    let perf_v1 = run(&["performance", "--format=json-v1"], &db, None);
+    assert_eq!(perf_v1.status.code(), Some(4));
+    let text = String::from_utf8(perf_v1.stdout).unwrap();
+    assert!(text.contains("\"status\":\"partial\""));
+    assert!(text.contains("MEASURE_SESSION_UNAVAILABLE"));
+
+    let tool = root.join("measure-session");
+    write_script(&tool, "#!/bin/sh\nexit 0\n");
+    let perf_v1_ok = run(&["performance", "--format=json-v1"], &db, Some(&tool));
+    assert_eq!(perf_v1_ok.status.code(), Some(0));
+    assert!(String::from_utf8(perf_v1_ok.stdout)
+        .unwrap()
+        .contains("\"status\":\"ok\""));
+
+    let no_proc = temp_root("no-proc");
+    let failed = Command::new(env!("CARGO_BIN_EXE_motectl"))
+        .args(["performance", "--format=json-v1"])
+        .env("MOTE_PROC_ROOT", &no_proc)
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(7));
+    assert!(String::from_utf8(failed.stdout)
+        .unwrap()
+        .contains("\"code\":\"BACKEND_ERROR\""));
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&no_proc);
+}

@@ -1,6 +1,6 @@
 ---
 name: motectl
-description: Use Mote's `motectl` CLI to search the Mote Catalog, inspect package metadata, resolve install targets, preview read-only pacman transactions, and manage local PKGBUILD records. Use when a user asks about Mote software, catalog search/preview, local AUR/GitHub PKGBUILD review/build records, stable JSON output for scripts, or when an AI needs Mote-specific package metadata without editing files or calling pacman directly.
+description: Use Mote's `motectl` CLI to search the Mote Catalog, inspect package metadata, resolve install targets, preview read-only pacman transactions, delegate desktop config/session operations, run read-only doctor checks, and manage local PKGBUILD records. Use when a user asks about Mote software, catalog search/preview, local AUR/GitHub PKGBUILD review/build records, stable JSON output for scripts, or when an AI needs Mote-specific package metadata without editing files or calling pacman directly.
 ---
 
 # motectl
@@ -15,6 +15,17 @@ motectl search <关键词>
 motectl info <应用 ID>
 motectl plan <应用 ID>...
 motectl preview <应用 ID>...
+motectl config <mote-config 参数...>
+motectl session <mote-session-control 参数...>
+motectl recover [--dry-run] [--json]
+motectl doctor [--json]
+motectl drivers check [--root DIR] [--wireless-test]
+motectl history [--limit N] [--json]
+motectl install <应用 ID>... [--preview]
+motectl remove <应用 ID|包名>... [--preview]
+motectl update --preview
+motectl status [--json]
+motectl performance [--json]
 motectl local list|show|validate|path
 motectl local review|record|diff|remove
 motectl local build|install|fetch-aur|fetch-github|check-updates
@@ -22,7 +33,9 @@ motectl --help
 motectl --version
 ```
 
-The following design-doc commands are **not implemented yet**; do not claim they exist or emulate them with raw commands: `install`, `remove`, `update`, `history`, `doctor`, `status`, `drivers`, `performance`, `config`, `session`, `recover`.
+`config`, `session`, `recover` delegate to the existing `mote-config`/`mote-session-control` commands (no duplicated config logic); `doctor` is a read-only check of pacman local DB readability, catalog size, and tool availability; `drivers check` delegates to read-only `mote-hw-diag` (`--wireless-test` needs explicit user consent and never contacts public sites); `history` reads `pacman.log` and shows the most recent events first. `install`/`remove` are preview-first: `--preview` uses read-only `pacman --print`; actual writes require an interactive terminal and invoke `pkexec`/native `pacman` without `--noconfirm`, and are refused in pipes/JSON/json-v1. `remove` never auto-removes orphan dependencies. `update --preview` only reads local `pacman -Qu` state and is not a full system upgrade; use `pacman -Syu` for upgrades. For delegated commands `--json` is forwarded to `mote-config`/`mote-session-control`; `drivers check` does not yet support `--json`/json-v1, and delegated config/session/recover return `UNSUPPORTED` for json-v1.
+
+`status` is a read-only summary of the pacman local DB, catalog size, and tool availability. `performance` reads only `/proc/meminfo` and `/proc/loadavg`; it is explicitly not a performance-budget or regression result, and returns `partial` when `measure-session` is unavailable. No remaining design-doc CLI families are unimplemented. The CLI is packaged separately as `mote-motectl` (unique owner of `/usr/bin/motectl`); `mote-software` only ships the GUI. If `/usr/bin/motectl` is missing on an old install, it arrives through normal `pacman -Syu` meta upgrade rather than manual file copying.
 
 ## Output modes
 

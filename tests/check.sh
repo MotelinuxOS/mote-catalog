@@ -13,7 +13,7 @@ cargo test --locked
 (cd software && cargo test --locked)
 
 bash -n scripts/build-packages.sh scripts/verify-repo.sh scripts/stage-pages.sh \
-    packages/mote-software/PKGBUILD tests/check.sh
+    packages/mote-software/PKGBUILD packages/mote-motectl/PKGBUILD tests/check.sh
 python3 -m py_compile scripts/check-upstreams.py
 python3 scripts/check-upstreams.py --check-config
 

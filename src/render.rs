@@ -582,6 +582,295 @@ pub fn render_preview(preview: &TransactionPreview, opts: &RenderOptions) -> Str
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckStatus {
+    Ok,
+    Warn,
+    Error,
+    Untested,
+}
+
+impl CheckStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Untested => "untested",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "通过",
+            Self::Warn => "需要处理",
+            Self::Error => "失败",
+            Self::Untested => "未测试",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckRow {
+    pub name: String,
+    pub status: CheckStatus,
+    pub detail: String,
+}
+
+pub fn render_doctor_plain(checks: &[CheckRow]) -> String {
+    let mut out = String::new();
+    for check in checks {
+        out.push_str(&format!(
+            "{}\t{}\t{}\n",
+            check.status.as_str(),
+            sanitize(&check.name),
+            sanitize(&check.detail)
+        ));
+    }
+    out
+}
+
+pub fn render_doctor(checks: &[CheckRow], opts: &RenderOptions) -> String {
+    let issues = checks
+        .iter()
+        .filter(|check| matches!(check.status, CheckStatus::Warn | CheckStatus::Error))
+        .count();
+    let right = if issues == 0 {
+        "全部正常".to_string()
+    } else {
+        format!("{issues} 项需要处理")
+    };
+    let mut out = header("系统检查", &right, opts);
+    for check in checks {
+        let (marker, color) = match check.status {
+            CheckStatus::Ok => (if opts.ascii { "[OK]" } else { "✓" }, GREEN),
+            CheckStatus::Warn => (if opts.ascii { "[!]" } else { "!" }, YELLOW),
+            CheckStatus::Error => (if opts.ascii { "[ERR]" } else { "✗" }, RED),
+            CheckStatus::Untested => (if opts.ascii { "[--]" } else { "·" }, DIM),
+        };
+        let name = sanitize(&check.name);
+        let prefix = format!("  {marker}  {name}  ");
+        let prefix_width = display_width(&prefix);
+        let available = opts.width.saturating_sub(prefix_width).max(1);
+        let chunks = wrap_value(&check.detail, available);
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            if index == 0 {
+                out.push_str("  ");
+                out.push_str(&paint(marker, color, opts));
+                out.push_str("  ");
+                out.push_str(&name);
+                out.push_str("  ");
+            } else {
+                out.push_str(&" ".repeat(prefix_width));
+            }
+            out.push_str(&chunk);
+            out.push('\n');
+        }
+    }
+    if checks.iter().any(|check| !matches!(check.status, CheckStatus::Ok)) {
+        out.push('\n');
+        out.push_str(&next_line("下一步", "motectl drivers check", opts));
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEvent {
+    pub timestamp: String,
+    pub action: String,
+    pub name: String,
+    pub detail: String,
+}
+
+fn history_action(action: &str, opts: &RenderOptions) -> (&'static str, &'static str, &'static str) {
+    match action {
+        "installed" => (if opts.ascii { "+" } else { "+" }, "安装", GREEN),
+        "upgraded" => (if opts.ascii { "^" } else { "↑" }, "升级", CYAN),
+        "downgraded" => (if opts.ascii { "v" } else { "↓" }, "降级", YELLOW),
+        "reinstalled" => (if opts.ascii { "=" } else { "↻" }, "重装", CYAN),
+        "removed" => (if opts.ascii { "-" } else { "-" }, "移除", RED),
+        _ => ("·", "操作", ""),
+    }
+}
+
+pub fn render_history_plain(events: &[HistoryEvent]) -> String {
+    let mut out = String::new();
+    for event in events {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            sanitize(&event.timestamp),
+            sanitize(&event.action),
+            sanitize(&event.name),
+            sanitize(&event.detail)
+        ));
+    }
+    out
+}
+
+pub fn render_history(events: &[HistoryEvent], opts: &RenderOptions) -> String {
+    if events.is_empty() {
+        return "没有安装历史记录\n".to_string();
+    }
+    let mut out = header("操作历史", &format!("最近 {} 条", events.len()), opts);
+    for event in events {
+        let (marker, label, color) = history_action(&event.action, opts);
+        let value = format!(
+            "{} {}  ({})",
+            sanitize(&event.name),
+            sanitize(&event.detail),
+            sanitize(&event.timestamp)
+        );
+        let prefix = format!("  {}  {}", marker, label);
+        let prefix_width = display_width(&prefix);
+        let available = opts.width.saturating_sub(prefix_width + 3).max(1);
+        let chunks = wrap_value(&value, available);
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            if index == 0 {
+                out.push_str(&paint(&prefix, color, opts));
+                out.push_str("   ");
+            } else {
+                out.push_str(&" ".repeat(prefix_width + 3));
+            }
+            out.push_str(&chunk);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpgradeEntry {
+    pub name: String,
+    pub old_version: String,
+    pub new_version: String,
+}
+
+pub fn render_upgrades_plain(upgrades: &[UpgradeEntry]) -> String {
+    let mut out = String::new();
+    for entry in upgrades {
+        out.push_str(&format!(
+            "{}\t{}\t{}\n",
+            sanitize(&entry.name),
+            sanitize(&entry.old_version),
+            sanitize(&entry.new_version)
+        ));
+    }
+    out
+}
+
+pub fn render_upgrades(upgrades: &[UpgradeEntry], opts: &RenderOptions) -> String {
+    if upgrades.is_empty() {
+        return "没有可用更新（本地索引，未刷新远端）\n".to_string();
+    }
+    let mut out = header("系统更新", "仅预览", opts);
+    for entry in upgrades {
+        let value = format!(
+            "{}  {} {} {}",
+            sanitize(&entry.name),
+            sanitize(&entry.old_version),
+            if opts.ascii { "->" } else { "→" },
+            sanitize(&entry.new_version)
+        );
+        let marker = if opts.ascii { "^" } else { "↑" };
+        let prefix = format!("  {}  升级", marker);
+        let prefix_width = display_width(&prefix);
+        let available = opts.width.saturating_sub(prefix_width + 3).max(1);
+        let chunks = wrap_value(&value, available);
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            if index == 0 {
+                out.push_str(&paint(&prefix, CYAN, opts));
+                out.push_str("   ");
+            } else {
+                out.push_str(&" ".repeat(prefix_width + 3));
+            }
+            out.push_str(&chunk);
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    out.push_str(&format!("升级  {}\n", upgrades.len()));
+    out.push_str("尚未修改系统（本地索引，未刷新远端）。\n");
+    out
+}
+
+pub fn render_remove_plain(preview: &TransactionPreview) -> String {
+    let mut out = String::new();
+    for pkg in &preview.packages {
+        out.push_str(&format!("{}\t{}\n", sanitize(&pkg.name), sanitize(&pkg.version)));
+    }
+    for pkg in &preview.orphans {
+        out.push_str(&format!("# orphan\t{}\t{}\n", sanitize(&pkg.name), sanitize(&pkg.version)));
+    }
+    out
+}
+
+pub fn render_remove(preview: &TransactionPreview, opts: &RenderOptions) -> String {
+    if preview.packages.is_empty() {
+        return "没有需要移除的软件包\n".to_string();
+    }
+    let mut out = header("移除预览", "仅预览", opts);
+    for pkg in &preview.packages {
+        let value = format!("{}/{} {}", sanitize(&pkg.repository), sanitize(&pkg.name), sanitize(&pkg.version));
+        let prefix = format!("  {}  移除", if opts.ascii { "-" } else { "-" });
+        let prefix_width = display_width(&prefix);
+        let available = opts.width.saturating_sub(prefix_width + 3).max(1);
+        for (index, chunk) in wrap_value(&value, available).into_iter().enumerate() {
+            if index == 0 {
+                out.push_str(&paint(&prefix, RED, opts));
+                out.push_str("   ");
+            } else {
+                out.push_str(&" ".repeat(prefix_width + 3));
+            }
+            out.push_str(&chunk);
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    out.push_str(&format!("移除  {}\n", preview.packages.len()));
+    if !preview.orphans.is_empty() {
+        out.push_str(&warning_line(
+            &format!("另有 {} 个依赖可能受影响，不会自动移除", preview.orphans.len()),
+            opts,
+        ));
+    }
+    out.push_str("尚未修改系统。\n");
+    out
+}
+
+pub fn render_status_plain(fields: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (label, value) in fields {
+        out.push_str(&format!("{}\t{}\n", sanitize(label), sanitize(value)));
+    }
+    out
+}
+
+pub fn render_status(fields: &[(String, String)], opts: &RenderOptions) -> String {
+    let mut out = header("Mote 状态", "只读", opts);
+    render_fields(fields, opts, &mut out);
+    out
+}
+
+pub fn render_performance_plain(fields: &[(String, String)], warnings: &[String]) -> String {
+    let mut out = render_status_plain(fields);
+    for warning in warnings {
+        out.push_str(&format!("# warning\t{}\n", sanitize(warning)));
+    }
+    out
+}
+
+pub fn render_performance(fields: &[(String, String)], warnings: &[String], opts: &RenderOptions) -> String {
+    let mut out = header("性能快照", "只读", opts);
+    render_fields(fields, opts, &mut out);
+    if !warnings.is_empty() {
+        out.push('\n');
+        for warning in warnings {
+            out.push_str(&warning_line(warning, opts));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

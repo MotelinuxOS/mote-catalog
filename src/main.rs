@@ -1,11 +1,13 @@
 use mote_catalog::{
     format_size,
     local::{self, LocalPackage},
-    package_infos, preview_install,
-    render::{self, RenderOptions},
+    package_infos, preview_install, preview_remove,
+    render::{self, CheckRow, CheckStatus, HistoryEvent, RenderOptions, UpgradeEntry},
     App, Catalog, PackageInfo, TransactionPreview,
 };
 use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 fn json_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
@@ -867,6 +869,539 @@ fn locale_is_utf8() -> bool {
     true
 }
 
+fn tool_available(env_key: &str, program: &str) -> bool {
+    if let Some(value) = std::env::var_os(env_key) {
+        PathBuf::from(value).is_file()
+    } else {
+        executable_on_path(program)
+    }
+}
+
+fn package_db_info() -> (PathBuf, bool, usize) {
+    let path = std::env::var_os("MOTE_PACMAN_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/pacman/local"));
+    let Ok(entries) = std::fs::read_dir(&path) else {
+        return (path, false, 0);
+    };
+    let count = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir() && entry.path().join("desc").is_file())
+        .count();
+    (path, true, count)
+}
+
+fn fields_json(fields: &[(String, String)]) -> String {
+    format!(
+        "[{}]",
+        fields
+            .iter()
+            .map(|(name, value)| format!(
+                "{{\"name\":{},\"value\":{}}}",
+                json_escape(name),
+                json_escape(value)
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+fn status_snapshot(c: &Catalog) -> (Vec<(String, String)>, bool) {
+    let (db_path, db_ok, db_count) = package_db_info();
+    let fields = vec![
+        (
+            "软件包数据库".to_string(),
+            if db_ok {
+                format!("可读取 · {db_count} 个本地包")
+            } else {
+                format!("无法读取 {}", db_path.display())
+            },
+        ),
+        (
+            "Mote 目录".to_string(),
+            format!(
+                "{} 个应用 · {} 项推荐",
+                c.apps().len(),
+                c.recommended_ids().len()
+            ),
+        ),
+        (
+            "配置 CLI".to_string(),
+            if tool_available("MOTE_CONFIG_BIN", "mote-config") {
+                "mote-config 可用".to_string()
+            } else {
+                "未找到 mote-config".to_string()
+            },
+        ),
+        (
+            "会话控制".to_string(),
+            if tool_available("MOTE_SESSION_CONTROL_BIN", "mote-session-control") {
+                "mote-session-control 可用".to_string()
+            } else {
+                "未找到 mote-session-control".to_string()
+            },
+        ),
+        (
+            "硬件诊断".to_string(),
+            if tool_available("MOTE_HW_DIAG_BIN", "mote-hw-diag") {
+                "mote-hw-diag 可用".to_string()
+            } else {
+                "未找到 mote-hw-diag".to_string()
+            },
+        ),
+    ];
+    (fields, db_ok)
+}
+
+fn read_u64_field(text: &str, key: &str) -> Option<u64> {
+    let mut value = None;
+    for line in text.lines() {
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim() != key {
+            continue;
+        }
+        value = rest
+            .split_whitespace()
+            .next()
+            .and_then(|part| part.parse::<u64>().ok());
+    }
+    value
+}
+
+fn performance_snapshot() -> Result<(Vec<(String, String)>, bool, Vec<String>, u64, u64, f64), String> {
+    let proc_root = std::env::var_os("MOTE_PROC_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/proc"));
+    let meminfo = std::fs::read_to_string(proc_root.join("meminfo"))
+        .map_err(|err| format!("无法读取 {}：{err}", proc_root.join("meminfo").display()))?;
+    let total_kb = read_u64_field(&meminfo, "MemTotal")
+        .ok_or("meminfo 缺少 MemTotal")?;
+    let available_kb = read_u64_field(&meminfo, "MemAvailable")
+        .ok_or("meminfo 缺少 MemAvailable")?;
+    let total = total_kb.saturating_mul(1024);
+    let available = available_kb.saturating_mul(1024);
+    let loadavg = std::fs::read_to_string(proc_root.join("loadavg"))
+        .map_err(|err| format!("无法读取 {}：{err}", proc_root.join("loadavg").display()))?;
+    let load_1m = loadavg
+        .split_whitespace()
+        .next()
+        .and_then(|value| value.parse::<f64>().ok())
+        .ok_or("loadavg 无法解析")?;
+    let measure = tool_available("MOTE_MEASURE_SESSION_BIN", "measure-session");
+    let mut warnings = vec!["基础只读快照，不是性能预算或回归成绩".to_string()];
+    if !measure {
+        warnings.push("未找到 measure-session，未执行会话采样".to_string());
+    }
+    let fields = vec![
+        ("内存总量".to_string(), format_size(total)),
+        ("可用内存".to_string(), format_size(available)),
+        ("1 分钟负载".to_string(), format!("{load_1m:.2}")),
+        (
+            "会话测量工具".to_string(),
+            if measure {
+                "measure-session 可用".to_string()
+            } else {
+                "未找到 measure-session".to_string()
+            },
+        ),
+    ];
+    Ok((fields, measure, warnings, total, available, load_1m))
+}
+
+fn performance_json(fields: &[(String, String)], total: u64, available: u64, load_1m: f64, measure: bool) -> String {
+    format!(
+        "{{\"fields\":{},\"memory_total_bytes\":{},\"memory_available_bytes\":{},\"load_1m\":{:.2},\"measure_session\":{}}}",
+        fields_json(fields),
+        total,
+        available,
+        load_1m,
+        measure
+    )
+}
+
+fn executable_on_path(program: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| dir.join(program).is_file())
+}
+
+fn tool_check(name: &str, env_key: &str, program: &str) -> CheckRow {
+    let available = if let Some(value) = std::env::var_os(env_key) {
+        PathBuf::from(value).is_file()
+    } else {
+        executable_on_path(program)
+    };
+    if available {
+        CheckRow {
+            name: name.to_string(),
+            status: CheckStatus::Ok,
+            detail: format!("{program} 可用"),
+        }
+    } else {
+        CheckRow {
+            name: name.to_string(),
+            status: CheckStatus::Untested,
+            detail: format!("未找到 {program}"),
+        }
+    }
+}
+
+fn doctor_checks(c: &Catalog) -> Vec<CheckRow> {
+    let db = std::env::var_os("MOTE_PACMAN_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/pacman/local"));
+    let db_ok = std::fs::read_dir(&db).is_ok();
+    vec![
+        CheckRow {
+            name: "软件包数据库".to_string(),
+            status: if db_ok { CheckStatus::Ok } else { CheckStatus::Warn },
+            detail: if db_ok {
+                "可读取".to_string()
+            } else {
+                format!("无法读取 {}", db.display())
+            },
+        },
+        CheckRow {
+            name: "Mote 目录".to_string(),
+            status: CheckStatus::Ok,
+            detail: format!("{} 个应用", c.apps().len()),
+        },
+        tool_check("配置 CLI", "MOTE_CONFIG_BIN", "mote-config"),
+        tool_check("会话控制", "MOTE_SESSION_CONTROL_BIN", "mote-session-control"),
+        tool_check("硬件诊断", "MOTE_HW_DIAG_BIN", "mote-hw-diag"),
+    ]
+}
+
+fn doctor_check_json(check: &CheckRow) -> String {
+    format!(
+        "{{\"name\":{},\"status\":{},\"detail\":{}}}",
+        json_escape(&check.name),
+        json_escape(check.status.as_str()),
+        json_escape(&check.detail)
+    )
+}
+
+fn doctor_json(checks: &[CheckRow]) -> String {
+    format!(
+        "{{\"checks\":[{}]}}",
+        checks.iter().map(doctor_check_json).collect::<Vec<_>>().join(",")
+    )
+}
+
+fn run_external(
+    env_key: &str,
+    default_program: &str,
+    label: &str,
+    args: &[&str],
+    json: bool,
+) -> Result<(), String> {
+    let program = std::env::var_os(env_key)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default_program));
+    let mut command = Command::new(&program);
+    command.args(args);
+    if json {
+        command.arg("--json");
+    }
+    let status = command
+        .status()
+        .map_err(|err| format!("无法运行 {label}（{}）：{err}", program.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+fn run_doctor(c: &Catalog, json: bool, render_opts: &RenderOptions) -> Result<(), String> {
+    let checks = doctor_checks(c);
+    if json {
+        println!("{}", doctor_json(&checks));
+    } else if render_opts.interactive {
+        print!("{}", render::render_doctor(&checks, render_opts));
+    } else {
+        print!("{}", render::render_doctor_plain(&checks));
+    }
+    Ok(())
+}
+
+fn run_external_raw(
+    env_key: &str,
+    default_program: &str,
+    label: &str,
+    args: &[&str],
+) -> Result<(), String> {
+    let program = std::env::var_os(env_key)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(default_program));
+    let status = Command::new(&program)
+        .args(args)
+        .status()
+        .map_err(|err| format!("无法运行 {label}（{}）：{err}", program.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+fn parse_history_args(args: &[&str]) -> Result<usize, String> {
+    let mut limit = 20usize;
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index];
+        let value = if arg == "--limit" {
+            index += 1;
+            args.get(index)
+                .ok_or("history --limit 需要一个数字")?
+                .to_string()
+        } else if let Some(value) = arg.strip_prefix("--limit=") {
+            value.to_string()
+        } else {
+            return Err(format!("history 未知选项：{arg}"));
+        };
+        limit = value
+            .parse::<usize>()
+            .map_err(|_| format!("无效的历史条数：{value}"))?;
+        if limit == 0 {
+            return Err("历史条数必须大于 0".into());
+        }
+        if limit > 1000 {
+            return Err("历史条数最多 1000".into());
+        }
+        index += 1;
+    }
+    Ok(limit)
+}
+
+fn parse_pacman_history(text: &str, limit: usize) -> Vec<HistoryEvent> {
+    let mut events = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some((timestamp_part, rest)) = line.split_once("] [ALPM] ") else {
+            continue;
+        };
+        let timestamp = timestamp_part.trim_start_matches('[').trim().to_string();
+        let Some((action_token, package_part)) = rest.split_once(' ') else {
+            continue;
+        };
+        let action = match action_token {
+            "installed" | "upgraded" | "downgraded" | "reinstalled" | "removed" => action_token,
+            _ => continue,
+        };
+        let package_part = package_part.trim();
+        let (name, detail) = if let Some(open) = package_part.find(" (") {
+            (
+                package_part[..open].trim(),
+                package_part[open + 2..]
+                    .trim_end_matches(')')
+                    .trim(),
+            )
+        } else {
+            (package_part, "")
+        };
+        if name.is_empty() {
+            continue;
+        }
+        events.push(HistoryEvent {
+            timestamp,
+            action: action.to_string(),
+            name: name.to_string(),
+            detail: detail.to_string(),
+        });
+    }
+    events.reverse();
+    events.truncate(limit);
+    events
+}
+
+fn history_event_json(event: &HistoryEvent) -> String {
+    format!(
+        "{{\"timestamp\":{},\"action\":{},\"name\":{},\"detail\":{}}}",
+        json_escape(&event.timestamp),
+        json_escape(&event.action),
+        json_escape(&event.name),
+        json_escape(&event.detail)
+    )
+}
+
+fn history_json(events: &[HistoryEvent]) -> String {
+    format!(
+        "{{\"events\":[{}]}}",
+        events.iter().map(history_event_json).collect::<Vec<_>>().join(",")
+    )
+}
+
+fn read_history(limit: usize) -> Result<Vec<HistoryEvent>, String> {
+    let path = std::env::var_os("MOTE_PACMAN_LOG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/log/pacman.log"));
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(parse_pacman_history(&text, limit)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(format!("无法读取 pacman 日志 {}：{err}", path.display())),
+    }
+}
+
+fn run_history(args: &[&str], json: bool, render_opts: &RenderOptions) -> Result<(), String> {
+    let limit = parse_history_args(args)?;
+    let events = read_history(limit)?;
+    if json {
+        println!("{}", history_json(&events));
+    } else if render_opts.interactive {
+        print!("{}", render::render_history(&events, render_opts));
+    } else {
+        print!("{}", render::render_history_plain(&events));
+    }
+    Ok(())
+}
+
+fn is_root() -> bool {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() == 0 }
+}
+
+fn pacman_bin() -> PathBuf {
+    std::env::var_os("MOTE_PACMAN_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/pacman"))
+}
+
+fn parse_action_args(args: &[&str], command: &str) -> Result<(bool, Vec<String>), String> {
+    let mut preview = false;
+    let mut items = Vec::new();
+    for arg in args {
+        match *arg {
+            "--preview" => preview = true,
+            value if value.starts_with("--") => {
+                return Err(format!("{command} 未知选项：{value}"));
+            }
+            value => items.push(value.to_string()),
+        }
+    }
+    Ok((preview, items))
+}
+
+fn valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "-+._@".contains(ch))
+}
+
+fn resolve_remove_targets(c: &Catalog, items: &[String]) -> Result<Vec<String>, String> {
+    let mut targets = Vec::new();
+    for item in items {
+        if let Some(app) = c.find(item) {
+            for package in &app.packages {
+                if !targets.contains(package) {
+                    targets.push(package.clone());
+                }
+            }
+        } else {
+            if !valid_package_name(item) {
+                return Err(format!("无效的软件包名：{item}"));
+            }
+            if !targets.contains(item) {
+                targets.push(item.clone());
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Err("remove 需要至少一个应用 ID 或软件包名".into());
+    }
+    Ok(targets)
+}
+
+fn parse_upgrades_output(text: &str) -> Result<Vec<UpgradeEntry>, String> {
+    let mut upgrades = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let Some((name, rest)) = line.split_once(' ') else {
+            return Err(format!("无法解析 pacman -Qu 输出：{line}"));
+        };
+        let Some((old_version, new_version)) = rest.split_once(" -> ") else {
+            return Err(format!("无法解析 pacman -Qu 输出：{line}"));
+        };
+        upgrades.push(UpgradeEntry {
+            name: name.to_string(),
+            old_version: old_version.trim().to_string(),
+            new_version: new_version.trim().to_string(),
+        });
+    }
+    Ok(upgrades)
+}
+
+fn preview_upgrades() -> Result<Vec<UpgradeEntry>, String> {
+    let output = Command::new(pacman_bin())
+        .args(["-Qu"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("无法运行 pacman：{err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() {
+        return parse_upgrades_output(&stdout);
+    }
+    if stdout.trim().is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(format!("pacman -Qu 预检失败：{}", stderr.trim()));
+    }
+    parse_upgrades_output(&stdout)
+}
+
+fn upgrades_json(upgrades: &[UpgradeEntry]) -> String {
+    let items = upgrades
+        .iter()
+        .map(|entry| {
+            format!(
+                "{{\"name\":{},\"old_version\":{},\"new_version\":{}}}",
+                json_escape(&entry.name),
+                json_escape(&entry.old_version),
+                json_escape(&entry.new_version)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"upgrades\":[{items}]}}")
+}
+
+fn run_privileged_pacman(args: &[String]) -> Result<(), String> {
+    let mut command = if is_root() {
+        let mut command = Command::new("/usr/bin/pacman");
+        command.args(args);
+        command
+    } else {
+        let pkexec = std::env::var_os("MOTE_PKEXEC_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/usr/bin/pkexec"));
+        let mut command = Command::new(pkexec);
+        command
+            .arg("--disable-internal-agent")
+            .arg("/usr/bin/pacman")
+            .args(args);
+        command
+    };
+    let status = command
+        .status()
+        .map_err(|err| format!("无法启动 pacman 或授权：{err}"))?;
+    if status.success() {
+        Ok(())
+    } else if matches!(status.code(), Some(126 | 127)) {
+        Err("未获得管理员授权（已取消或 polkit 不可用）".into())
+    } else {
+        Err(format!("pacman 事务失败（退出码 {:?}）", status.code()))
+    }
+}
+
 fn v1_command_label(args: &[&str]) -> String {
     if args.first() == Some(&"providers") && args.get(1) == Some(&"list") {
         "providers list".to_string()
@@ -1030,6 +1565,192 @@ fn run_v1(args: &[&str], c: &Catalog) -> (String, i32) {
             );
             v1_ok("preview", &data)
         }
+        ["install", rest @ ..] => {
+            let (preview_only, items) = match parse_action_args(rest, "install") {
+                Ok(value) => value,
+                Err(err) => return v1_error("install", "INVALID_ARGUMENT", &err, 2, false),
+            };
+            if items.is_empty() {
+                return v1_error("install", "INVALID_ARGUMENT", "install 需要至少一个应用 ID", 2, false);
+            }
+            let specs = match c.plan_many(&items) {
+                Ok(specs) => specs,
+                Err(err) => return v1_map_error("install", &err),
+            };
+            let preview = match preview_install(&specs) {
+                Ok(preview) => preview,
+                Err(err) => return v1_error("install", "BACKEND_ERROR", &err, 7, true),
+            };
+            if !preview_only {
+                return v1_error(
+                    "install",
+                    "INTERACTION_REQUIRED",
+                    "安装需要交互终端确认；--format=json-v1 仅支持 --preview",
+                    6,
+                    false,
+                );
+            }
+            let data = format!(
+                "{{\"specs\":{},\"preview\":{}}}",
+                json_string_list(&specs),
+                preview_json(&preview)
+            );
+            v1_ok("install", &data)
+        }
+        ["remove", rest @ ..] => {
+            let (preview_only, items) = match parse_action_args(rest, "remove") {
+                Ok(value) => value,
+                Err(err) => return v1_error("remove", "INVALID_ARGUMENT", &err, 2, false),
+            };
+            if items.is_empty() {
+                return v1_error("remove", "INVALID_ARGUMENT", "remove 需要至少一个目标", 2, false);
+            }
+            let targets = match resolve_remove_targets(c, &items) {
+                Ok(targets) => targets,
+                Err(err) => return v1_error("remove", "INVALID_ARGUMENT", &err, 2, false),
+            };
+            let preview = match preview_remove(&targets) {
+                Ok(preview) => preview,
+                Err(err) => return v1_error("remove", "BACKEND_ERROR", &err, 7, true),
+            };
+            if !preview_only {
+                return v1_error(
+                    "remove",
+                    "INTERACTION_REQUIRED",
+                    "移除需要交互终端确认；--format=json-v1 仅支持 --preview",
+                    6,
+                    false,
+                );
+            }
+            let data = format!(
+                "{{\"targets\":{},\"preview\":{}}}",
+                json_string_list(&targets),
+                preview_json(&preview)
+            );
+            v1_ok("remove", &data)
+        }
+        ["update", rest @ ..] => {
+            let mut preview_only = false;
+            for arg in rest {
+                match *arg {
+                    "--preview" => preview_only = true,
+                    other => {
+                        return v1_error(
+                            "update",
+                            "INVALID_ARGUMENT",
+                            &format!("update 未知选项：{other}"),
+                            2,
+                            false,
+                        )
+                    }
+                }
+            }
+            if !preview_only {
+                return v1_error(
+                    "update",
+                    "INVALID_ARGUMENT",
+                    "完整系统升级请使用 pacman -Syu；--format=json-v1 仅支持 --preview",
+                    2,
+                    false,
+                );
+            }
+            match preview_upgrades() {
+                Ok(upgrades) => v1_ok("update", &upgrades_json(&upgrades)),
+                Err(err) => v1_error("update", "BACKEND_ERROR", &err, 7, true),
+            }
+        }
+        ["history", rest @ ..] => {
+            let limit = match parse_history_args(rest) {
+                Ok(limit) => limit,
+                Err(err) => {
+                    return v1_error("history", "INVALID_ARGUMENT", &err, 2, false)
+                }
+            };
+            match read_history(limit) {
+                Ok(events) => v1_ok("history", &history_json(&events)),
+                Err(err) => v1_error("history", "BACKEND_ERROR", &err, 7, true),
+            }
+        }
+        ["drivers", "check", ..] => v1_error(
+            "drivers",
+            "UNSUPPORTED",
+            "drivers check 尚未接入 --format=json-v1",
+            2,
+            false,
+        ),
+        ["doctor"] => {
+            let checks = doctor_checks(c);
+            let data = doctor_json(&checks);
+            let warnings: Vec<(&str, String)> = checks
+                .iter()
+                .filter(|check| matches!(check.status, CheckStatus::Warn | CheckStatus::Error))
+                .map(|check| {
+                    (
+                        "CHECK_ISSUE",
+                        format!("{}：{}", check.name, check.detail),
+                    )
+                })
+                .collect();
+            if warnings.is_empty() {
+                v1_ok("doctor", &data)
+            } else {
+                v1_partial("doctor", &data, &warnings, 4)
+            }
+        }
+        ["config", ..] => v1_error(
+            "config",
+            "UNSUPPORTED",
+            "config 子命令尚未接入 --format=json-v1",
+            2,
+            false,
+        ),
+        ["session", ..] => v1_error(
+            "session",
+            "UNSUPPORTED",
+            "session 子命令尚未接入 --format=json-v1",
+            2,
+            false,
+        ),
+        ["recover", ..] => v1_error(
+            "recover",
+            "UNSUPPORTED",
+            "recover 尚未接入 --format=json-v1",
+            2,
+            false,
+        ),
+        ["status"] => {
+            let (fields, db_ok) = status_snapshot(c);
+            let data = format!(
+                "{{\"fields\":{},\"package_db_readable\":{}}}",
+                fields_json(&fields),
+                db_ok
+            );
+            if db_ok {
+                v1_ok("status", &data)
+            } else {
+                v1_partial(
+                    "status",
+                    &data,
+                    &[("DATABASE_UNAVAILABLE", "无法读取软件包数据库".to_string())],
+                    4,
+                )
+            }
+        }
+        ["performance"] => match performance_snapshot() {
+            Ok((fields, measure, warnings, total, available, load_1m)) => {
+                let data = performance_json(&fields, total, available, load_1m, measure);
+                if measure {
+                    v1_ok("performance", &data)
+                } else {
+                    let warnings: Vec<(&str, String)> = warnings
+                        .into_iter()
+                        .map(|warning| ("MEASURE_SESSION_UNAVAILABLE", warning))
+                        .collect();
+                    v1_partial("performance", &data, &warnings, 4)
+                }
+            }
+            Err(err) => v1_error("performance", "BACKEND_ERROR", &err, 7, true),
+        },
         ["local", rest @ ..] if !rest.is_empty() => v1_error(
             "local",
             "UNSUPPORTED",
@@ -1056,11 +1777,26 @@ fn help_text() -> String {
   info <应用 ID>              查看目录与包元数据
   plan <应用 ID>...           解析安装目标
   preview <应用 ID>...        只读事务预览
+  history [--limit N]         最近的 pacman 操作历史
+
+变更
+  install <应用 ID>... [--preview]  安装（需交互终端确认；预览只读）
+  remove <应用 ID|包名>... [--preview]  移除（需交互终端确认；预览只读）
+  update --preview            只读预览本地 pacman 索引升级（完整升级用 pacman -Syu）
+  config <参数...>            委托 mote-config
+  session <参数...>           委托 mote-session-control
+  recover [--dry-run]         恢复 last-good（委托 mote-session-control recover）
 
 本地软件
   local list | show | validate | path
   local review | record | diff | remove
   local build | install | fetch-aur | fetch-github | check-updates
+
+诊断
+  doctor                      只读系统检查
+  status                      只读系统/目录/工具状态
+  performance                 只读 /proc 快照（非预算成绩）
+  drivers check <参数...>     委托 mote-hw-diag 只读硬件诊断
 
 选项
   --plain                      无装饰文本（兼容旧输出）
@@ -1121,11 +1857,11 @@ fn run() -> Result<(), String> {
         }
         index += 1;
     }
-    if args.iter().any(|a| *a == "--help" || *a == "-h") || args.as_slice() == ["help"] {
+    if args.len() == 1 && matches!(args[0], "--help" | "-h" | "help") {
         print!("{}", help_text());
         return Ok(());
     }
-    if args.iter().any(|a| *a == "--version" || *a == "-V") || args.as_slice() == ["version"] {
+    if args.len() == 1 && matches!(args[0], "--version" | "-V" | "version") {
         println!("motectl {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
@@ -1277,6 +2013,145 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        ["config", rest @ ..] => run_external(
+            "MOTE_CONFIG_BIN",
+            "mote-config",
+            "mote-config",
+            rest,
+            json,
+        ),
+        ["session", rest @ ..] => run_external(
+            "MOTE_SESSION_CONTROL_BIN",
+            "mote-session-control",
+            "mote-session-control",
+            rest,
+            json,
+        ),
+        ["recover", rest @ ..] => {
+            let mut child_args = Vec::with_capacity(rest.len() + 1);
+            child_args.push("recover");
+            child_args.extend_from_slice(rest);
+            run_external(
+                "MOTE_SESSION_CONTROL_BIN",
+                "mote-session-control",
+                "mote-session-control",
+                &child_args,
+                json,
+            )
+        }
+        ["doctor"] => run_doctor(&c, json, &render_opts),
+        ["install", rest @ ..] => {
+            let (preview_only, items) = parse_action_args(rest, "install")?;
+            if items.is_empty() {
+                return Err("install 需要至少一个应用 ID".into());
+            }
+            let specs = c.plan_many(&items)?;
+            let preview = preview_install(&specs)?;
+            if preview_only {
+                if json {
+                    println!(
+                        "{{\"specs\":{},\"preview\":{}}}",
+                        json_string_list(&specs),
+                        preview_json(&preview)
+                    );
+                } else if interactive {
+                    print!("{}", render::render_preview(&preview, &render_opts));
+                } else {
+                    print_preview_plain(&preview);
+                }
+                return Ok(());
+            }
+            if json || plain || !stdout_tty || !std::io::stdin().is_terminal() {
+                return Err("安装需要交互终端确认；请使用 --preview 预览或原生 pacman -S".into());
+            }
+            print!("{}", render::render_preview(&preview, &render_opts));
+            if preview.packages.is_empty() {
+                return Ok(());
+            }
+            let mut args = vec!["-S".to_string(), "--needed".to_string()];
+            args.extend(specs);
+            run_privileged_pacman(&args)
+        }
+        ["remove", rest @ ..] => {
+            let (preview_only, items) = parse_action_args(rest, "remove")?;
+            if items.is_empty() {
+                return Err("remove 需要至少一个目标".into());
+            }
+            let targets = resolve_remove_targets(&c, &items)?;
+            let preview = preview_remove(&targets)?;
+            if preview_only {
+                if json {
+                    println!(
+                        "{{\"targets\":{},\"preview\":{}}}",
+                        json_string_list(&targets),
+                        preview_json(&preview)
+                    );
+                } else if interactive {
+                    print!("{}", render::render_remove(&preview, &render_opts));
+                } else {
+                    print!("{}", render::render_remove_plain(&preview));
+                }
+                return Ok(());
+            }
+            if json || plain || !stdout_tty || !std::io::stdin().is_terminal() {
+                return Err("移除需要交互终端确认；请使用 --preview 预览或原生 pacman -R".into());
+            }
+            print!("{}", render::render_remove(&preview, &render_opts));
+            let mut args = vec!["-R".to_string()];
+            args.extend(targets);
+            run_privileged_pacman(&args)
+        }
+        ["update", rest @ ..] => {
+            let mut preview_only = false;
+            for arg in rest {
+                match *arg {
+                    "--preview" => preview_only = true,
+                    other => return Err(format!("update 未知选项：{other}")),
+                }
+            }
+            if !preview_only {
+                return Err("完整系统升级仍使用 pacman -Syu；预览请使用 motectl update --preview".into());
+            }
+            let upgrades = preview_upgrades()?;
+            if json {
+                println!("{}", upgrades_json(&upgrades));
+            } else if interactive {
+                print!("{}", render::render_upgrades(&upgrades, &render_opts));
+            } else {
+                print!("{}", render::render_upgrades_plain(&upgrades));
+            }
+            Ok(())
+        }
+        ["status"] => {
+            let (fields, _) = status_snapshot(&c);
+            if json {
+                println!("{{\"fields\":{}}}", fields_json(&fields));
+            } else if interactive {
+                print!("{}", render::render_status(&fields, &render_opts));
+            } else {
+                print!("{}", render::render_status_plain(&fields));
+            }
+            Ok(())
+        }
+        ["performance"] => {
+            let (fields, measure, warnings, total, available, load_1m) = performance_snapshot()?;
+            if json {
+                println!("{}", performance_json(&fields, total, available, load_1m, measure));
+            } else if interactive {
+                print!("{}", render::render_performance(&fields, &warnings, &render_opts));
+            } else {
+                print!("{}", render::render_performance_plain(&fields, &warnings));
+            }
+            Ok(())
+        }
+        ["history", rest @ ..] => run_history(rest, json, &render_opts),
+        ["drivers", "check", rest @ ..] => {
+            if json {
+                return Err("drivers check 暂不支持 --json；请使用原生 mote-hw-diag".into());
+            }
+            run_external_raw("MOTE_HW_DIAG_BIN", "mote-hw-diag", "mote-hw-diag", rest)
+        }
+        ["drivers", ..] => Err("用法：motectl drivers check [--root DIR] [--wireless-test]".into()),
         ["local", rest @ ..] if !rest.is_empty() => run_local(rest, json),
         _ => Err(
             "用法：motectl providers list | search <关键词> | info <应用 ID> | plan <应用 ID>... | preview <应用 ID>... | local list|show <ID>|validate|path|review <PKGBUILD>|record <PKGBUILD>|remove <ID>|build <PKGBUILD> [--json]"
